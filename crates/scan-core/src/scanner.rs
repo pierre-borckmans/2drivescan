@@ -20,7 +20,7 @@ use std::fs;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -189,6 +189,7 @@ struct Ctx<'a> {
     progress: &'a Progress,
     previous: Option<&'a Tree>,
     unreadable: AtomicU64,
+    readers: Slots,
     #[cfg(unix)]
     inodes: [Mutex<HashSet<(u64, u64)>>; 16],
 }
@@ -271,7 +272,7 @@ fn scan_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
 /// Reads a folder from disk.
 fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     let mut dir = DirTmp::new(job.name, job.size, job.mtime);
-    let listing = match listing::list_dir(&job.path) {
+    let listing = match ctx.readers.run(|| listing::list_dir(&job.path)) {
         Ok(l) => l,
         Err(ListError::Unreadable) => {
             dir.unreadable = true;
@@ -520,18 +521,64 @@ fn fill(dir: DirTmp, id: NodeId, parent: NodeId, out: &mut [MaybeUninit<Node>]) 
     }
 }
 
-fn default_threads() -> usize {
+fn default_threads(rescan: bool) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    if cfg!(target_os = "macos") && !rescan {
+        // A fresh scan reads every folder, and only 8 can be read at a time
+        // (see `max_readers`); more threads would only wait.
+        return cpus.clamp(4, 8);
+    }
+    // File system calls block a lot; oversubscribing helps on SSDs.
+    (cpus * 2).clamp(4, 32)
+}
+
+/// How many folders may be read at the same time.
+///
+/// On APFS, reading folders stops scaling at about 8 at a time: beyond that
+/// the kernel spends its time on lock contention, and 32 at a time took 1.5
+/// to 1.7 times as long (see docs/benchmarks.md). More threads still help a
+/// rescan, which mostly checks unchanged folders with one lstat each.
+fn max_readers(threads: usize) -> usize {
     if cfg!(target_os = "macos") {
-        // Reading folders on APFS stops scaling at about 8 threads: beyond
-        // that the kernel spends its time on lock contention, and 32 threads
-        // took 1.5 to 1.7 times as long as 8 (see docs/benchmarks.md).
-        cpus.clamp(4, 8)
+        threads.min(8)
     } else {
-        // File system calls block a lot; oversubscribing helps on SSDs.
-        (cpus * 2).clamp(4, 32)
+        threads
+    }
+}
+
+/// A counting semaphore: at most `n` callers run at the same time.
+struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    fn new(n: usize) -> Self {
+        Slots {
+            free: Mutex::new(n.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            while *free == 0 {
+                free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+            }
+            *free -= 1;
+        }
+        struct Release<'a>(&'a Slots);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        let _release = Release(self);
+        f()
     }
 }
 
@@ -554,8 +601,16 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
     }
     listing::disable_cloud_downloads();
     let scanned_at = now_ns();
+    // Only a scan of the same folder, made with the same excluded folders and
+    // with file dates (older saved scans have none), can be reused.
+    let previous = opts.previous.as_deref().filter(|p| {
+        p.root_path() == root
+            && !p.is_empty()
+            && p.has_file_dates()
+            && same_paths(p.excluded(), &opts.excluded)
+    });
     let threads = if opts.threads == 0 {
-        default_threads()
+        default_threads(previous.is_some())
     } else {
         opts.threads
     };
@@ -566,19 +621,12 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
         .build()
         .map_err(|e| ScanError::ThreadPool(e.to_string()))?;
 
-    // Only a scan of the same folder, made with the same excluded folders and
-    // with file dates (older saved scans have none), can be reused.
-    let previous = opts.previous.as_deref().filter(|p| {
-        p.root_path() == root
-            && !p.is_empty()
-            && p.has_file_dates()
-            && same_paths(p.excluded(), &opts.excluded)
-    });
     let ctx = Ctx {
         opts,
         progress,
         previous,
         unreadable: AtomicU64::new(0),
+        readers: Slots::new(max_readers(threads)),
         #[cfg(unix)]
         inodes: Default::default(),
     };
@@ -614,4 +662,31 @@ fn same_paths(a: &[PathBuf], b: &[PathBuf]) -> bool {
     b.sort();
     b.dedup();
     a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_limit_how_many_run_at_once() {
+        let slots = Slots::new(3);
+        let (running, most) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        slots.run(|| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= 3);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+    }
 }
