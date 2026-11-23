@@ -5,6 +5,11 @@ the Dutch version lives in `CHANGELOG.nl.md`.
 
 ## Unreleased
 
+- **Much faster rescans on macOS.** macOS keeps a log of which folders change (FSEvents). A rescan now asks it
+  what changed since the last scan, reads only those folders and takes the rest over without touching the disk.
+  The status bar says so ("updated 120 changed folders in 0.4 s"). When the log can't be trusted (events were
+  dropped, the volume's log was reset, the last scan is more than 30 days old), 2DriveScan checks every folder
+  as before. A file that grows inside an unchanged folder is now picked up too.
 - **Hidden space, broken down.** On macOS, the other volumes on the same disk (Preboot, Recovery, VM, Update, or
   volumes you added yourself, such as a Nix store) now get their own slice with their name and size, and a tooltip
   says what each one is for. Only what is left over is still called hidden space. The usage bar at the top shows

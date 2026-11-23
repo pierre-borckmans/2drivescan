@@ -3,6 +3,7 @@
 
 pub mod category;
 pub mod duplicates;
+pub mod history;
 mod listing;
 pub mod scanner;
 pub mod store;
@@ -12,6 +13,7 @@ pub use category::{categorize, Category, CATEGORY_COUNT};
 pub use duplicates::{
     compare_files, duplicate_candidates, find_duplicates, DupGroup, DupProgress, DupSnapshot,
 };
+pub use history::{Changes, Fallback, HistoryMark};
 pub use listing::disable_cloud_downloads;
 pub use scanner::{scan, Progress, ProgressSnapshot, ScanError, ScanOptions};
 pub use store::SavedScan;
@@ -396,6 +398,34 @@ mod tests {
             0
         );
         assert!(again.has_file_dates());
+    }
+
+    #[test]
+    fn history_mark_is_saved_and_optional() {
+        let dir = sample();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("mark.2ds");
+        let mark = HistoryMark {
+            event_id: 0x1234_5678_9abc,
+            volumes: vec![[7u8; 16], [9u8; 16]],
+        };
+        let tree = scan_sample(&dir).with_history(Some(mark.clone()));
+        store::save(&tree, &file, 0).unwrap();
+        assert_eq!(
+            store::read_summary(&file).unwrap().history,
+            Some(mark.clone())
+        );
+        let loaded = store::load(&file).unwrap();
+        assert_eq!(loaded.history(), Some(&mark));
+        assert_eq!(flat(&loaded), flat(&tree));
+        assert_eq!(loaded.excluded(), tree.excluded());
+
+        // Without a mark, and in the older format, there is none after loading.
+        store::save(&tree.with_history(None), &file, 0).unwrap();
+        assert_eq!(store::load(&file).unwrap().history(), None);
+        let tree = scan_sample(&dir).with_history(Some(mark));
+        store::tests::save_version(&tree, &file, 1).unwrap();
+        assert_eq!(store::load(&file).unwrap().history(), None);
     }
 
     #[cfg(unix)]

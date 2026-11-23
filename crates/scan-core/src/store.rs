@@ -16,6 +16,11 @@
 //! Version 2 (2DriveScan 0.5) adds the modification time of every file and,
 //! at the end of the header, flags and the folders the scan excluded.
 //! Version 1 files still load; their files have no dates.
+//!
+//! Since 2DriveScan 0.6 a version 2 header may end with where the file
+//! system's change history stood when the scan started (flag
+//! `HEADER_HISTORY`): the event id and the volume UUIDs. Readers that do not
+//! know it ignore those trailing bytes, so the version number stays 2.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -24,6 +29,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::category::{Category, CATEGORY_COUNT};
+use crate::history::HistoryMark;
 use crate::tree::{dominant, Kind, Node, NodeId, Tree, NO_PARENT};
 
 const MAGIC: &[u8; 6] = b"2DSCAN";
@@ -31,6 +37,7 @@ const VERSION: u16 = 2;
 const OLDEST_VERSION: u16 = 1;
 
 const HEADER_FILE_DATES: u8 = 1;
+const HEADER_HISTORY: u8 = 2;
 
 const FLAG_UNREADABLE: u8 = 1;
 const FLAG_COMPLETE: u8 = 2;
@@ -55,6 +62,9 @@ pub struct SavedScan {
     /// Folders the scan excluded (version 2).
     #[serde(skip)]
     pub excluded: Vec<String>,
+    /// Where the change history stood when the scan started.
+    #[serde(skip)]
+    pub history: Option<HistoryMark>,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -151,10 +161,21 @@ fn encode_header(s: &SavedScan, version: u16) -> io::Result<Vec<u8>> {
         return Ok(h);
     }
     // Version 2 additions; older readers ignore trailing header bytes.
-    h.push(if s.file_dates { HEADER_FILE_DATES } else { 0 });
+    let mut flags = if s.file_dates { HEADER_FILE_DATES } else { 0 };
+    if s.history.is_some() {
+        flags |= HEADER_HISTORY;
+    }
+    h.push(flags);
     write_varint(&mut h, s.excluded.len() as u64)?;
     for e in &s.excluded {
         write_str(&mut h, e)?;
+    }
+    if let Some(mark) = &s.history {
+        h.write_all(&mark.event_id.to_le_bytes())?;
+        write_varint(&mut h, mark.volumes.len() as u64)?;
+        for v in &mark.volumes {
+            h.write_all(v)?;
+        }
     }
     Ok(h)
 }
@@ -183,6 +204,7 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
         nodes: next_u64(&mut r)?,
         file_dates: false,
         excluded: Vec::new(),
+        history: None,
     };
     // Version 2 additions (absent in version 1 headers).
     if !r.is_empty() {
@@ -196,6 +218,21 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
             summary
                 .excluded
                 .push(read_str(&mut r, 64 * 1024)?.into_string());
+        }
+        if flag[0] & HEADER_HISTORY != 0 {
+            r.read_exact(&mut b8)?;
+            let event_id = u64::from_le_bytes(b8);
+            let count = read_varint(&mut r)?;
+            if count > 64 {
+                return Err(bad("too many volumes"));
+            }
+            let mut volumes = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let mut uuid = [0u8; 16];
+                r.read_exact(&mut uuid)?;
+                volumes.push(uuid);
+            }
+            summary.history = Some(HistoryMark { event_id, volumes });
         }
     }
     Ok(summary)
@@ -238,6 +275,7 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
             .iter()
             .map(|p| p.display().to_string())
             .collect(),
+        history: tree.history().cloned().filter(|_| version >= 2),
     };
 
     if let Some(dir) = path.parent() {
@@ -417,7 +455,8 @@ pub fn load(path: &Path) -> io::Result<Tree> {
         scanned_at,
         summary.complete,
     )
-    .with_meta(summary.file_dates, excluded))
+    .with_meta(summary.file_dates, excluded)
+    .with_history(summary.history))
 }
 
 #[cfg(test)]
