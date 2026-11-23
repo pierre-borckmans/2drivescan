@@ -24,6 +24,9 @@
 //! The ceiling, on macOS: the same parallel walk with nothing but
 //! `getattrlistbulk` calls (same attributes, same threads) and no tree:
 //!   bench <path> --raw [--threads N] [--min-attrs] [--openat [--known-count]]
+//!
+//! Saving and loading alone, on a saved scan:
+//!   bench store <file.2ds> [--runs N]
 //! `--min-attrs` asks only for names, devices and types; `--openat` opens
 //! subfolders relative to their parent's descriptor; `--known-count` (with
 //! `--openat`) also asks for each folder's entry count, skips empty folders
@@ -108,6 +111,9 @@ fn parse() -> Args {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("gen") {
         return generate();
+    }
+    if std::env::args().nth(1).as_deref() == Some("store") {
+        return store_bench();
     }
     let args = parse();
     let root = std::fs::canonicalize(&args.path).expect("path");
@@ -242,6 +248,41 @@ fn single(root: &Path, args: &Args) {
     if let Some(file) = &args.save {
         store::save(&tree, file, 0).expect("save");
     }
+}
+
+/// Times saving and loading a saved scan, alternately.
+fn store_bench() {
+    let mut args = std::env::args().skip(2);
+    let file = PathBuf::from(args.next().expect("bench store <file.2ds> [--runs N]"));
+    let mut runs = 5;
+    if args.next().as_deref() == Some("--runs") {
+        runs = args.next().and_then(|v| v.parse().ok()).expect("--runs N");
+    }
+    let tree = store::load(&file).expect("load");
+    let out = std::env::temp_dir().join(format!("2drivescan-store-{}.2ds", std::process::id()));
+    let (mut saves, mut loads) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        let t = Instant::now();
+        store::save(&tree, &out, 0).expect("save");
+        saves.push(ms(t));
+        let t = Instant::now();
+        let back = store::load(&out).expect("load");
+        loads.push(ms(t));
+        assert_eq!(fingerprint(&back), fingerprint(&tree));
+    }
+    let _ = std::fs::remove_file(&out);
+    saves.sort_by(f64::total_cmp);
+    loads.sort_by(f64::total_cmp);
+    println!(
+        "nodes={} save_ms={:.1} save_min={:.1} save_max={:.1} load_ms={:.1} load_min={:.1} load_max={:.1}",
+        tree.len(),
+        saves[runs / 2],
+        saves[0],
+        saves[runs - 1],
+        loads[runs / 2],
+        loads[0],
+        loads[runs - 1]
+    );
 }
 
 fn ms(t: Instant) -> f64 {
