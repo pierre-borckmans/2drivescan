@@ -700,8 +700,8 @@ export function createMock() {
       return {
         purgeable: 18.4 * GB,
         snapshots: [
-          { name: 'com.apple.os.update-182F06D70C9D02A9A9077E3BC880E61B', kind: 'system', date: null, purgeable: false },
-          { name: 'com.apple.os.update-4D3DD3EA347A325AE189B4743B3996C9', kind: 'update', date: null, purgeable: false },
+          { name: 'com.apple.os.update-0123456789ABCDEF0123456789ABCDEF', kind: 'system', date: null, purgeable: false },
+          { name: 'com.apple.os.update-FEDCBA9876543210FEDCBA9876543210', kind: 'update', date: null, purgeable: false },
           { name: 'com.apple.os.update-MSUPrepareUpdate', kind: 'update', date: null, purgeable: false },
           tm(5, 'local'),
           tm(3, 'local'),

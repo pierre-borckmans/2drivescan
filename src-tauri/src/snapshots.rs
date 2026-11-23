@@ -339,7 +339,7 @@ mod tests {
             c("com.apple.TimeMachine.2026-11-23-101530.backup"),
             TimeMachineBackup
         );
-        assert_eq!(c("com.apple.os.update-182F06D70C9D"), Update);
+        assert_eq!(c("com.apple.os.update-0123456789AB"), Update);
         assert_eq!(c("com.apple.os.update-MSUPrepareUpdate"), Update);
         assert_eq!(c("com.bombich.ccc.1234"), Other);
         assert_eq!(
