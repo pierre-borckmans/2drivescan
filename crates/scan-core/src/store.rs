@@ -18,7 +18,7 @@
 //! Version 1 files still load; their files have no dates.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -129,13 +129,22 @@ fn write_str(w: &mut impl Write, s: &str) -> io::Result<()> {
 }
 
 fn read_str(r: &mut impl Read, max: u64) -> io::Result<Box<str>> {
+    read_str_with(r, max, &mut Vec::new())
+}
+
+/// [`read_str`] with a reusable buffer, so each string allocates only once.
+fn read_str_with(r: &mut impl Read, max: u64, buf: &mut Vec<u8>) -> io::Result<Box<str>> {
     let len = read_varint(r)?;
     if len > max {
         return Err(bad("string too long"));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into())
+    buf.clear();
+    buf.resize(len as usize, 0);
+    r.read_exact(buf)?;
+    Ok(match std::str::from_utf8(buf) {
+        Ok(s) => s.into(),
+        Err(_) => String::from_utf8_lossy(buf).into(),
+    })
 }
 
 fn encode_header(s: &SavedScan, version: u16) -> io::Result<Vec<u8>> {
@@ -318,13 +327,51 @@ pub fn read_summary(path: &Path) -> io::Result<SavedScan> {
     open_checked(path).map(|(_, s, _)| s)
 }
 
+/// Decompressed bytes parsed at a time. Tests use a tiny buffer so that
+/// records cut off at its end (the slow path) are covered.
+const LOAD_BUFFER: usize = if cfg!(test) { 61 } else { 256 * 1024 };
+
+/// One node as stored.
+struct Record {
+    head: [u8; 3],
+    kind: Kind,
+    name: Box<str>,
+    size: u64,
+    mtime: i64,
+    child_count: u64,
+}
+
+fn read_record(r: &mut impl Read, version: u16, name_buf: &mut Vec<u8>) -> io::Result<Record> {
+    let mut head = [0u8; 3];
+    r.read_exact(&mut head)?;
+    let kind = kind_from(head[0])?;
+    let name = read_str_with(r, 64 * 1024, name_buf)?;
+    let size = read_varint(r)?;
+    let (mtime, child_count) = if kind == Kind::Dir {
+        (unzigzag(read_varint(r)?), read_varint(r)?)
+    } else if version >= 2 {
+        (unzigzag(read_varint(r)?), 0)
+    } else {
+        (0, 0)
+    };
+    Ok(Record {
+        head,
+        kind,
+        name,
+        size,
+        mtime,
+        child_count,
+    })
+}
+
 /// Loads a saved scan.
 pub fn load(path: &Path) -> io::Result<Tree> {
     let (mut r, summary, version) = open_checked(path)?;
     let mut ts = [0u8; 8];
     r.read_exact(&mut ts)?;
     let scanned_at = i64::from_le_bytes(ts);
-    let mut body = BufReader::new(lz4_flex::frame::FrameDecoder::new(r));
+    let mut body = BufReader::with_capacity(LOAD_BUFFER, lz4_flex::frame::FrameDecoder::new(r));
+    let mut name_buf = Vec::new();
 
     let capacity = summary.nodes.min(50_000_000) as usize;
     let mut nodes: Vec<Node> = Vec::with_capacity(capacity);
@@ -343,17 +390,30 @@ pub fn load(path: &Path) -> io::Result<Tree> {
             None if nodes.is_empty() => NO_PARENT,
             None => break,
         };
-        let mut head = [0u8; 3];
-        body.read_exact(&mut head)?;
-        let kind = kind_from(head[0])?;
-        let name = read_str(&mut body, 64 * 1024)?;
-        let size = read_varint(&mut body)?;
-        let (mtime, child_count) = if kind == Kind::Dir {
-            (unzigzag(read_varint(&mut body)?), read_varint(&mut body)?)
-        } else if version >= 2 {
-            (unzigzag(read_varint(&mut body)?), 0)
-        } else {
-            (0, 0)
+        // Parse straight from the decoder's buffer; a record cut off at the
+        // end of the buffer is read again through the stream.
+        let fast = {
+            let avail = body.fill_buf()?;
+            let mut rest = avail;
+            read_record(&mut rest, version, &mut name_buf)
+                .map(|rec| (rec, avail.len() - rest.len()))
+        };
+        let Record {
+            head,
+            kind,
+            name,
+            size,
+            mtime,
+            child_count,
+        } = match fast {
+            Ok((rec, used)) => {
+                body.consume(used);
+                rec
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                read_record(&mut body, version, &mut name_buf)?
+            }
+            Err(e) => return Err(e),
         };
         let id = nodes.len() as NodeId;
         if id == NO_PARENT {

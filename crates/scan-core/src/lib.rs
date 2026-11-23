@@ -102,6 +102,14 @@ mod tests {
         files.sort();
         expected.sort();
         assert_eq!(files, expected);
+
+        // And it survives saving and loading (in tests, loading parses
+        // through a tiny buffer, so many records straddle its end).
+        let file = dir.path().join("scan.2ds");
+        store::save(&tree, &file, 0).unwrap();
+        let loaded = store::load(&file).unwrap();
+        assert_eq!(flat(&loaded), flat(&tree));
+        assert_eq!(loaded.category_totals(0), tree.category_totals(0));
     }
 
     #[test]
