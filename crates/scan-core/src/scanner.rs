@@ -300,7 +300,13 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
         _ => HashMap::new(),
     };
 
-    let mut subdirs = Vec::new();
+    let dirs = listing
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Dir)
+        .count();
+    let mut subdirs = Vec::with_capacity(dirs);
+    dir.files.reserve_exact(listing.entries.len() - dirs);
     let (mut bytes, mut count) = (0u64, 0u64);
     for e in listing.entries {
         if e.kind == EntryKind::Dir {
