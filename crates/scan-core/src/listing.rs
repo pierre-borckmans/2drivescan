@@ -369,6 +369,7 @@ mod macos {
                 if count == 0 {
                     return Ok(());
                 }
+                out.entries.reserve(count as usize);
                 let mut off = 0usize;
                 for _ in 0..count {
                     if off + 4 > buf.len() {

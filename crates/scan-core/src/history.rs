@@ -709,6 +709,7 @@ mod fsevents_tests {
 
     #[test]
     fn scans_that_may_cross_volumes_record_no_mark() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         let tree = scan(&root, &ScanOptions::default(), &Progress::new()).unwrap();
         assert!(tree.history().is_none());
@@ -716,6 +717,7 @@ mod fsevents_tests {
 
     #[test]
     fn rescan_reads_only_changed_folders_and_matches_a_full_scan() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         let saves = tempfile::tempdir().unwrap();
         let first = full(&root);
@@ -748,6 +750,7 @@ mod fsevents_tests {
 
     #[test]
     fn rescan_without_changes_reads_nothing() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         // Changes reach the history with a delay; let those of making the
         // sample arrive first, or they count as changes after the scan.
@@ -761,6 +764,7 @@ mod fsevents_tests {
 
     #[test]
     fn repeated_rescans_stay_correct() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         let mut tree = full(&root);
         for round in 0..4 {
@@ -780,6 +784,7 @@ mod fsevents_tests {
 
     #[test]
     fn untrusted_history_falls_back_to_a_checked_rescan() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         let first = full(&root);
         let mut mark = first.history().cloned().unwrap();
@@ -817,6 +822,7 @@ mod fsevents_tests {
     /// at the path the scanner walks.
     #[test]
     fn whole_disk_history_places_changes_where_the_scan_sees_them() {
+        let _quiet = crate::BUSY_FS.read().unwrap_or_else(|e| e.into_inner());
         let (_dir, root) = sample();
         let before = sys::current_event_id().unwrap();
         write(&root.join("a/keep/disk.txt"), 1_000);

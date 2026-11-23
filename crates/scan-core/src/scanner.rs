@@ -21,9 +21,10 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -161,6 +162,8 @@ struct DirTmp {
     cats: [u64; CATEGORY_COUNT],
     files: Vec<FileTmp>,
     dirs: Vec<DirTmp>,
+    /// Nodes in this subtree, the folder itself included.
+    nodes: usize,
 }
 
 impl DirTmp {
@@ -175,6 +178,7 @@ impl DirTmp {
             cats: [0; CATEGORY_COUNT],
             files: Vec::new(),
             dirs: Vec::new(),
+            nodes: 1,
         }
     }
 
@@ -182,6 +186,7 @@ impl DirTmp {
         self.cats[file.category.index()] += file.size;
         self.size += file.size;
         self.items += 1;
+        self.nodes += 1;
         self.files.push(file);
     }
 }
@@ -202,6 +207,7 @@ struct Ctx<'a> {
     /// Set when only these folders may have changed since `previous`.
     changes: Option<&'a Changes>,
     unreadable: AtomicU64,
+    readers: Slots,
     #[cfg(unix)]
     inodes: [Mutex<HashSet<(u64, u64)>>; 16],
 }
@@ -293,7 +299,7 @@ fn scan_checked(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
 /// Reads a folder from disk.
 fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     let mut dir = DirTmp::new(job.name, job.size, job.mtime);
-    let listing = match listing::list_dir(&job.path) {
+    let listing = match ctx.readers.run(|| listing::list_dir(&job.path)) {
         Ok(l) => l,
         Err(ListError::Unreadable) => {
             dir.unreadable = true;
@@ -322,7 +328,13 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
         _ => HashMap::new(),
     };
 
-    let mut subdirs = Vec::new();
+    let dirs = listing
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Dir)
+        .count();
+    let mut subdirs = Vec::with_capacity(dirs);
+    dir.files.reserve_exact(listing.entries.len() - dirs);
     let (mut bytes, mut count) = (0u64, 0u64);
     for e in listing.entries {
         if e.kind == EntryKind::Dir {
@@ -438,6 +450,7 @@ fn add_up(mut dir: DirTmp, ctx: &Ctx<'_>) -> DirTmp {
     for d in &dir.dirs {
         dir.size += d.size;
         dir.items += d.items;
+        dir.nodes += d.nodes;
         for (dst, src) in dir.cats.iter_mut().zip(d.cats.iter()) {
             *dst += *src;
         }
@@ -603,47 +616,133 @@ fn flatten(
     finished: bool,
     excluded: Vec<PathBuf>,
 ) -> Tree {
-    let mut nodes: Vec<Node> = Vec::with_capacity((root.items as usize).saturating_add(1024));
-    nodes.push(dir_node(&root, NO_PARENT));
-    let mut stack: Vec<(DirTmp, NodeId)> = vec![(root, 0)];
-    while let Some((dir, id)) = stack.pop() {
-        let DirTmp { files, dirs, .. } = dir;
-        let mut children: Vec<NodeId> = Vec::with_capacity(files.len() + dirs.len());
-        for f in files {
-            children.push(nodes.len() as NodeId);
-            nodes.push(Node {
-                name: f.name,
-                size: f.size,
-                items: 1,
-                parent: id,
-                kind: f.kind,
-                category: f.category,
-                unreadable: false,
-                removed: false,
-                complete: true,
-                mtime: f.mtime,
-                children: Vec::new(),
-                cats: None,
-            });
-        }
-        for d in dirs {
-            let cid = nodes.len() as NodeId;
-            children.push(cid);
-            nodes.push(dir_node(&d, id));
-            stack.push((d, cid));
-        }
-        children.sort_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
-        nodes[id as usize].children = children;
-    }
+    let total = root.nodes;
+    let mut nodes: Vec<Node> = Vec::with_capacity(total);
+    fill(root, 0, NO_PARENT, &mut nodes.spare_capacity_mut()[..total]);
+    // SAFETY: `fill` initialized exactly the first `total` slots.
+    unsafe { nodes.set_len(total) };
     Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished).with_meta(true, excluded)
 }
 
-fn default_threads() -> usize {
+/// Subtrees smaller than this are flattened on the current thread.
+const PARALLEL_FLATTEN: usize = 8192;
+
+/// Writes the subtree of `dir` into `out`, which has exactly `dir.nodes`
+/// slots and starts at node `id`: the folder, its files, then the subtree of
+/// each subfolder. Subtrees are independent, so large ones are written in
+/// parallel.
+fn fill(dir: DirTmp, id: NodeId, parent: NodeId, out: &mut [MaybeUninit<Node>]) {
+    debug_assert_eq!(out.len(), dir.nodes);
+    let parallel = dir.nodes >= PARALLEL_FLATTEN;
+    let mut node = dir_node(&dir, parent);
+    let DirTmp { files, dirs, .. } = dir;
+    let (head, rest) = out.split_at_mut(1);
+    let (file_slots, mut rest) = rest.split_at_mut(files.len());
+
+    // (size, id) of every child, in listing order: files, then folders.
+    let mut order: Vec<(u64, NodeId)> = Vec::with_capacity(files.len() + dirs.len());
+    let mut next = id + 1;
+    for (slot, f) in file_slots.iter_mut().zip(files) {
+        order.push((f.size, next));
+        next += 1;
+        slot.write(Node {
+            name: f.name,
+            size: f.size,
+            items: 1,
+            parent: id,
+            kind: f.kind,
+            category: f.category,
+            unreadable: false,
+            removed: false,
+            complete: true,
+            mtime: f.mtime,
+            children: Vec::new(),
+            cats: None,
+        });
+    }
+    let mut jobs = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        let len = d.nodes;
+        let (slots, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        rest = tail;
+        order.push((d.size, next));
+        jobs.push((d, next, slots));
+        next += len as NodeId;
+    }
+    // Largest first; ties keep listing order.
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    node.children = order.into_iter().map(|(_, c)| c).collect();
+    head[0].write(node);
+
+    if parallel {
+        jobs.into_par_iter()
+            .for_each(|(d, cid, slots)| fill(d, cid, id, slots));
+    } else {
+        for (d, cid, slots) in jobs {
+            fill(d, cid, id, slots);
+        }
+    }
+}
+
+fn default_threads(rescan: bool) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    if cfg!(target_os = "macos") && !rescan {
+        // A fresh scan reads every folder, and only 8 can be read at a time
+        // (see `max_readers`); more threads would only wait.
+        return cpus.clamp(4, 8);
+    }
     // File system calls block a lot; oversubscribing helps on SSDs.
     (cpus * 2).clamp(4, 32)
+}
+
+/// How many folders may be read at the same time.
+///
+/// On APFS, reading folders stops scaling at about 8 at a time: beyond that
+/// the kernel spends its time on lock contention, and 32 at a time took 1.5
+/// to 1.7 times as long (see docs/benchmarks.md). More threads still help a
+/// rescan, which mostly checks unchanged folders with one lstat each.
+fn max_readers(threads: usize) -> usize {
+    if cfg!(target_os = "macos") {
+        threads.min(8)
+    } else {
+        threads
+    }
+}
+
+/// A counting semaphore: at most `n` callers run at the same time.
+struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    fn new(n: usize) -> Self {
+        Slots {
+            free: Mutex::new(n.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            while *free == 0 {
+                free = self.freed.wait(free).unwrap_or_else(|e| e.into_inner());
+            }
+            *free -= 1;
+        }
+        struct Release<'a>(&'a Slots);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                self.0.freed.notify_one();
+            }
+        }
+        let _release = Release(self);
+        f()
+    }
 }
 
 pub(crate) fn now_ns() -> i64 {
@@ -665,8 +764,14 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
     }
     listing::disable_cloud_downloads();
     let scanned_at = now_ns();
+    // Only a scan of the same folder, made with the same excluded folders and
+    // with file dates (older saved scans have none), can be reused.
+    let previous = opts
+        .previous
+        .as_deref()
+        .filter(|p| can_continue(p, root, opts));
     let threads = if opts.threads == 0 {
-        default_threads()
+        default_threads(previous.is_some())
     } else {
         opts.threads
     };
@@ -677,10 +782,6 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
         .build()
         .map_err(|e| ScanError::ThreadPool(e.to_string()))?;
 
-    let previous = opts
-        .previous
-        .as_deref()
-        .filter(|p| can_continue(p, root, opts));
     let mark = match &opts.history {
         Some(m) => Some(m.clone()),
         None => history::mark(root, opts),
@@ -691,6 +792,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
         previous,
         changes: previous.and(opts.changed.as_deref()),
         unreadable: AtomicU64::new(0),
+        readers: Slots::new(max_readers(threads)),
         #[cfg(unix)]
         inodes: Default::default(),
     };
@@ -736,4 +838,31 @@ fn same_paths(a: &[PathBuf], b: &[PathBuf]) -> bool {
     b.sort();
     b.dedup();
     a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_limit_how_many_run_at_once() {
+        let slots = Slots::new(3);
+        let (running, most) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        slots.run(|| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+        });
+        assert!(most.load(Ordering::SeqCst) <= 3);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+    }
 }
