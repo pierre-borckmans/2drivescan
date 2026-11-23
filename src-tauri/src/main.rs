@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use scan_core::{
-    store, ChangeItem, Comparison, Crumb, DupProgress, DupSnapshot, ItemHit, NodeId, Progress,
-    SavedScan, Tree, TreeStats, ViewNode,
+    history, store, ChangeItem, Comparison, Crumb, DupProgress, DupSnapshot, ItemHit, NodeId,
+    Progress, SavedScan, Tree, TreeStats, ViewNode,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
@@ -103,6 +103,10 @@ struct DoneEvent {
     previous_ms: Option<i64>,
     /// Files carry modification dates (scans saved before 0.5 do not).
     file_dates: bool,
+    /// Set when the file system's change history told which folders
+    /// changed: the number of folders read again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed_folders: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -509,6 +513,7 @@ fn open_saved(app: AppHandle, state: State<'_, AppState>, path: String) -> CmdRe
         saved: true,
         previous_ms: previous_ms(&app, &root),
         file_dates,
+        changed_folders: None,
     })
 }
 
@@ -570,6 +575,17 @@ fn run_scan(
             .filter(|t| t.root_path() == root)
             .map(Arc::new);
     }
+    // Ask the change history (macOS) which folders changed since the saved
+    // scan; when it cannot be trusted, every folder is checked instead.
+    let tracked = match history::prepare(&root, &mut opts) {
+        Ok(_) => true,
+        Err(reason) => {
+            if opts.previous.is_some() {
+                eprintln!("rescan without change history: {reason:?}");
+            }
+            false
+        }
+    };
     let incremental = opts.previous.is_some();
 
     let finished = Arc::new(AtomicBool::new(false));
@@ -638,6 +654,7 @@ fn run_scan(
                     saved: false,
                     previous_ms,
                     file_dates,
+                    changed_folders: tracked.then(|| progress.changed.load(Ordering::Relaxed)),
                 },
             );
             write_current(&app);

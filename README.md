@@ -25,7 +25,8 @@
   `getattrlistbulk`). It counts the space files actually take on disk (sparse files and hard links are handled
   correctly), stays on one volume and never downloads files that only live in iCloud or other cloud folders.
 - **Scans are saved.** Reopen the last scan of a drive instantly. A rescan only reads folders that changed,
-  usually in seconds, and an interrupted scan continues where it stopped.
+  usually in seconds; on macOS it asks the system's change log (FSEvents) which folders those are, so it doesn't
+  even have to check the others. An interrupted scan continues where it stopped.
 - **See what changed.** Every scan is compared with the previous one: the Changes tab and the "Changes" colors
   show what grew, what shrank and what is new.
 - **Duplicate files.** Finds files with identical contents (compared by size, then by checksum, not by name) and

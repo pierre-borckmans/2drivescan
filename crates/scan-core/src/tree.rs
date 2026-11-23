@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::category::{Category, CATEGORY_COUNT};
+use crate::history::HistoryMark;
 
 pub type NodeId = u32;
 pub const NO_PARENT: NodeId = u32::MAX;
@@ -248,6 +249,8 @@ pub struct Tree {
     file_dates: bool,
     /// Folders the scan was told to skip.
     excluded: Vec<PathBuf>,
+    /// Where the file system's change history stood when the scan started.
+    history: Option<HistoryMark>,
 }
 
 impl Tree {
@@ -267,6 +270,7 @@ impl Tree {
             finished,
             file_dates: false,
             excluded: Vec::new(),
+            history: None,
         }
     }
 
@@ -274,6 +278,17 @@ impl Tree {
         self.file_dates = file_dates;
         self.excluded = excluded;
         self
+    }
+
+    pub(crate) fn with_history(mut self, history: Option<HistoryMark>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Where the change history stood when the scan started (macOS), so the
+    /// next scan can ask what changed since.
+    pub fn history(&self) -> Option<&HistoryMark> {
+        self.history.as_ref()
     }
 
     /// Whether files carry modification times.

@@ -845,10 +845,14 @@ function showUsageTooltip() {
 function renderStatus() {
   const el = $('#status');
   if (!el || !state.result) return;
-  const { stats, elapsed_ms, saved } = state.result;
+  const { stats, elapsed_ms, saved, changed_folders } = state.result;
+  // A rescan that used the file system's change history read only the changed folders.
+  const summary = changed_folders != null
+    ? t('updated_summary', { files: count(stats.files), n: count(changed_folders), time: duration(elapsed_ms) })
+    : t('scanned_summary', { files: count(stats.files), time: duration(elapsed_ms) });
   let html = saved
     ? `<span>${esc(t('saved_summary', { files: count(stats.files), when: new Date(stats.scanned_at_ms).toLocaleString(lang(), { dateStyle: 'medium', timeStyle: 'short' }) }))}</span>`
-    : `<span>${esc(t('scanned_summary', { files: count(stats.files), time: duration(elapsed_ms) }))}</span>`;
+    : `<span>${esc(summary)}</span>`;
   if (stats.unreadable > 0) {
     if (isMac() && state.info.full_disk_access === true) {
       // With Full Disk Access, what is left belongs to the system (root-only or SIP-protected).

@@ -12,6 +12,10 @@
 //! without its folder changing. An interrupted scan returns what it has read
 //! so far, with unfinished folders marked incomplete, so the next scan can
 //! continue from there.
+//!
+//! When the file system's change history says which folders changed since
+//! the previous scan ([`ScanOptions::changed`], see [`crate::history`]), only
+//! those are read; everything else is taken over without touching the disk.
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -26,6 +30,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::category::{categorize, Category, CATEGORY_COUNT};
+use crate::history::{self, ChangeState, Changes, HistoryMark};
 use crate::listing::{self, EntryKind, ListError, RawEntry};
 use crate::tree::{dominant, Kind, Node, NodeId, Tree, NO_PARENT};
 
@@ -50,6 +55,13 @@ pub struct ScanOptions {
     /// An earlier (possibly interrupted) scan of the same root. Unchanged
     /// folders are taken over from it.
     pub previous: Option<Arc<Tree>>,
+    /// The only folders that may have changed since `previous` was scanned
+    /// (from the change history). Every other folder is taken over from
+    /// `previous` without reading it. Ignored without a usable `previous`.
+    pub changed: Option<Arc<Changes>>,
+    /// Where the change history stood when this scan started; recorded with
+    /// the result. Taken at the start of the scan when not set.
+    pub history: Option<HistoryMark>,
 }
 
 /// Live counters shared between the scanner and whoever reports progress.
@@ -61,6 +73,8 @@ pub struct Progress {
     pub errors: AtomicU64,
     /// Folders taken over from the previous scan without reading them.
     pub reused: AtomicU64,
+    /// Folders read again because the change history reported them.
+    pub changed: AtomicU64,
     cancelled: AtomicBool,
     current: Mutex<String>,
 }
@@ -72,6 +86,7 @@ pub struct ProgressSnapshot {
     pub bytes: u64,
     pub errors: u64,
     pub reused: u64,
+    pub changed: u64,
     pub current: String,
 }
 
@@ -95,6 +110,7 @@ impl Progress {
             bytes: self.bytes.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
             reused: self.reused.load(Ordering::Relaxed),
+            changed: self.changed.load(Ordering::Relaxed),
             current: self.current.lock().map(|c| c.clone()).unwrap_or_default(),
         }
     }
@@ -183,6 +199,8 @@ struct Ctx<'a> {
     opts: &'a ScanOptions,
     progress: &'a Progress,
     previous: Option<&'a Tree>,
+    /// Set when only these folders may have changed since `previous`.
+    changes: Option<&'a Changes>,
     unreadable: AtomicU64,
     #[cfg(unix)]
     inodes: [Mutex<HashSet<(u64, u64)>>; 16],
@@ -254,6 +272,15 @@ fn scan_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     if n.is_multiple_of(8) {
         ctx.progress.set_current(&job.path);
     }
+    if let Some(changes) = ctx.changes {
+        return scan_tracked(job, changes, ctx);
+    }
+    scan_checked(job, ctx)
+}
+
+/// Scans a folder, taking it over from the previous scan when its
+/// modification time did not change.
+fn scan_checked(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     if let Some((tree, id)) = ctx.reusable(job.previous, job.mtime) {
         if let Some(dir) = reuse_dir(&job, tree, id, ctx) {
             return dir;
@@ -402,6 +429,11 @@ fn finish(mut dir: DirTmp, subdirs: Vec<Pending>, ctx: &Ctx<'_>) -> DirTmp {
         .into_par_iter()
         .map(|job| scan_dir(job, ctx))
         .collect();
+    add_up(dir, ctx)
+}
+
+/// Adds the scanned subfolders to their folder's totals.
+fn add_up(mut dir: DirTmp, ctx: &Ctx<'_>) -> DirTmp {
     let mut complete = !ctx.progress.is_cancelled();
     for d in &dir.dirs {
         dir.size += d.size;
@@ -413,6 +445,137 @@ fn finish(mut dir: DirTmp, subdirs: Vec<Pending>, ctx: &Ctx<'_>) -> DirTmp {
     }
     dir.complete = complete;
     dir
+}
+
+/// Scans a folder when the change history tells which folders changed.
+fn scan_tracked(mut job: Pending, changes: &Changes, ctx: &Ctx<'_>) -> DirTmp {
+    let previous = ctx.previous.zip(job.previous).filter(|&(tree, id)| {
+        let n = tree.raw(id);
+        n.kind == Kind::Dir && !n.removed
+    });
+    let Some((tree, id)) = previous else {
+        // New since the previous scan: read it (and everything below).
+        ctx.progress.changed.fetch_add(1, Ordering::Relaxed);
+        return read_dir(job, ctx);
+    };
+    let node = tree.raw(id);
+    let usable = node.complete && !node.unreadable;
+    match changes.state(&job.path) {
+        ChangeState::Deep => scan_checked(job, ctx),
+        ChangeState::Clean if usable => copy_dir(tree, id, job.name, ctx),
+        ChangeState::Spine if usable => spine_dir(job, tree, id, ctx),
+        _ => {
+            // Changed, or not finished last time: read it again. Its parent
+            // may not have been read, so its own size and date are refreshed.
+            if let Ok(now) = listing::stat(&job.path) {
+                if now.kind == EntryKind::Dir {
+                    (job.size, job.mtime) = (now.size, now.mtime);
+                }
+            }
+            ctx.progress.changed.fetch_add(1, Ordering::Relaxed);
+            read_dir(job, ctx)
+        }
+    }
+}
+
+/// Size of a folder itself, without what is inside.
+fn own_size(tree: &Tree, id: NodeId) -> u64 {
+    let n = tree.raw(id);
+    let below: u64 = n.children.iter().map(|&c| tree.raw(c).size).sum();
+    n.size.saturating_sub(below)
+}
+
+/// A file of the previous scan. Large files are measured again: their size
+/// can change without any change being recorded for their folder (writes
+/// through memory mappings).
+fn copied_file(tree: &Tree, id: NodeId, path: impl FnOnce() -> PathBuf) -> FileTmp {
+    let n = tree.raw(id);
+    let (mut size, mut mtime) = (n.size, n.mtime);
+    if n.kind == Kind::File && size >= REMEASURE_FROM {
+        if let Ok(now) = listing::stat(&path()) {
+            (size, mtime) = (now.size, now.mtime);
+        }
+    }
+    FileTmp {
+        name: n.name.clone(),
+        size,
+        kind: n.kind,
+        category: n.category,
+        mtime,
+    }
+}
+
+/// Live entries of a folder in the previous scan.
+fn live_children(tree: &Tree, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    tree.raw(id).children.iter().copied().filter(move |&c| {
+        let n = tree.raw(c);
+        !n.removed && n.kind != Kind::Hidden
+    })
+}
+
+/// Adds files taken over from the previous scan to `dir`.
+fn add_copied(dir: &mut DirTmp, files: Vec<FileTmp>, ctx: &Ctx<'_>) {
+    let (mut bytes, mut count) = (0u64, 0u64);
+    for f in files {
+        bytes += f.size;
+        count += 1;
+        dir.add_file(f);
+    }
+    ctx.progress.reused.fetch_add(1, Ordering::Relaxed);
+    ctx.progress.files.fetch_add(count, Ordering::Relaxed);
+    ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// A folder that did not change itself but has changes below it: its files
+/// are taken over, its subfolders are looked at one by one.
+fn spine_dir(job: Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> DirTmp {
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for c in live_children(tree, id) {
+        let child = tree.raw(c);
+        if child.kind == Kind::Dir {
+            subdirs.push(Pending {
+                path: job.path.join(&*child.name),
+                name: child.name.clone(),
+                size: own_size(tree, c),
+                mtime: child.mtime,
+                previous: Some(c),
+            });
+        } else {
+            files.push(copied_file(tree, c, || job.path.join(&*child.name)));
+        }
+    }
+    let mut dir = DirTmp::new(job.name, job.size, job.mtime);
+    add_copied(&mut dir, files, ctx);
+    finish(dir, subdirs, ctx)
+}
+
+/// Takes a folder and everything below it over from the previous scan,
+/// without reading the disk (apart from re-measuring large files).
+fn copy_dir(tree: &Tree, id: NodeId, name: Box<str>, ctx: &Ctx<'_>) -> DirTmp {
+    let node = tree.raw(id);
+    let mut dir = DirTmp::new(name, own_size(tree, id), node.mtime);
+    if ctx.progress.is_cancelled() {
+        return dir;
+    }
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for c in live_children(tree, id) {
+        if tree.raw(c).kind == Kind::Dir {
+            subdirs.push(c);
+        } else {
+            files.push(copied_file(tree, c, || tree.path_of(c)));
+        }
+    }
+    add_copied(&mut dir, files, ctx);
+    ctx.progress
+        .dirs
+        .fetch_add(subdirs.len() as u64, Ordering::Relaxed);
+    dir.dirs = subdirs
+        .into_par_iter()
+        .map(|c| copy_dir(tree, c, tree.raw(c).name.clone(), ctx))
+        .collect();
+    add_up(dir, ctx)
 }
 
 fn dir_node(d: &DirTmp, parent: NodeId) -> Node {
@@ -483,7 +646,7 @@ fn default_threads() -> usize {
     (cpus * 2).clamp(4, 32)
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
@@ -514,18 +677,19 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
         .build()
         .map_err(|e| ScanError::ThreadPool(e.to_string()))?;
 
-    // Only a scan of the same folder, made with the same excluded folders and
-    // with file dates (older saved scans have none), can be reused.
-    let previous = opts.previous.as_deref().filter(|p| {
-        p.root_path() == root
-            && !p.is_empty()
-            && p.has_file_dates()
-            && same_paths(p.excluded(), &opts.excluded)
-    });
+    let previous = opts
+        .previous
+        .as_deref()
+        .filter(|p| can_continue(p, root, opts));
+    let mark = match &opts.history {
+        Some(m) => Some(m.clone()),
+        None => history::mark(root, opts),
+    };
     let ctx = Ctx {
         opts,
         progress,
         previous,
+        changes: previous.and(opts.changed.as_deref()),
         unreadable: AtomicU64::new(0),
         #[cfg(unix)]
         inodes: Default::default(),
@@ -550,7 +714,17 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
             finished,
             excluded,
         )
+        .with_history(mark)
     }))
+}
+
+/// Only a scan of the same folder, made with the same excluded folders and
+/// with file dates (older saved scans have none), can be reused.
+pub(crate) fn can_continue(previous: &Tree, root: &Path, opts: &ScanOptions) -> bool {
+    previous.root_path() == root
+        && !previous.is_empty()
+        && previous.has_file_dates()
+        && same_paths(previous.excluded(), &opts.excluded)
 }
 
 /// The same paths, in any order.

@@ -511,7 +511,7 @@ export function createMock() {
           currentScan = null;
           const s = { ...stats(), scanned_at_ms: scannedAt };
           saved.set(path, { root_path: path, scanned_at_ms: scannedAt, elapsed_ms: el, complete: true, size: s.size - hiddenBytes, files: s.files, dirs: s.dirs, unreadable: s.unreadable, nodes: nodes.length });
-          emit('scan-done', { scan_id: id, stats: s, elapsed_ms: el, volume: vol || null, saved: false, previous_ms: previous?.complete ? previous.scanned_at_ms : null, file_dates: true });
+          emit('scan-done', { scan_id: id, stats: s, elapsed_ms: el, volume: vol || null, saved: false, previous_ms: previous?.complete ? previous.scanned_at_ms : null, file_dates: true, ...(incremental ? { changed_folders: 120 } : {}) });
         }
       }, 70);
       currentScan = { path, scannedAt };

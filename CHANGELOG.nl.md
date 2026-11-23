@@ -4,6 +4,12 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **Veel snellere herscans op macOS.** macOS houdt bij welke mappen veranderen (FSEvents). Een herscan vraagt
+  nu wat er sinds de vorige scan veranderd is, leest alleen die mappen en neemt de rest over zonder de schijf aan
+  te raken. De statusbalk meldt dat ("120 gewijzigde mappen bijgewerkt in 0,4 s"). Is dat logboek niet
+  betrouwbaar (gebeurtenissen gemist, het logboek van het volume is gewist, de vorige scan is ouder dan 30
+  dagen), dan controleert 2DriveScan zoals vroeger elke map. Een bestand dat groeit in een verder ongewijzigde map
+  wordt nu ook opgemerkt.
 - **Verborgen ruimte uitgesplitst.** Op macOS krijgen de andere volumes op dezelfde schijf (Preboot, Recovery,
   VM, Update, of volumes die je zelf hebt toegevoegd, zoals een Nix-store) nu een eigen segment met naam en
   grootte, en een tooltip vertelt waar elk volume voor is. Alleen wat overblijft heet nog verborgen ruimte. Ook de
