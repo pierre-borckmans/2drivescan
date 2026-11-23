@@ -17,6 +17,7 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -145,6 +146,8 @@ struct DirTmp {
     cats: [u64; CATEGORY_COUNT],
     files: Vec<FileTmp>,
     dirs: Vec<DirTmp>,
+    /// Nodes in this subtree, the folder itself included.
+    nodes: usize,
 }
 
 impl DirTmp {
@@ -159,6 +162,7 @@ impl DirTmp {
             cats: [0; CATEGORY_COUNT],
             files: Vec::new(),
             dirs: Vec::new(),
+            nodes: 1,
         }
     }
 
@@ -166,6 +170,7 @@ impl DirTmp {
         self.cats[file.category.index()] += file.size;
         self.size += file.size;
         self.items += 1;
+        self.nodes += 1;
         self.files.push(file);
     }
 }
@@ -406,6 +411,7 @@ fn finish(mut dir: DirTmp, subdirs: Vec<Pending>, ctx: &Ctx<'_>) -> DirTmp {
     for d in &dir.dirs {
         dir.size += d.size;
         dir.items += d.items;
+        dir.nodes += d.nodes;
         for (dst, src) in dir.cats.iter_mut().zip(d.cats.iter()) {
             *dst += *src;
         }
@@ -440,39 +446,72 @@ fn flatten(
     finished: bool,
     excluded: Vec<PathBuf>,
 ) -> Tree {
-    let mut nodes: Vec<Node> = Vec::with_capacity((root.items as usize).saturating_add(1024));
-    nodes.push(dir_node(&root, NO_PARENT));
-    let mut stack: Vec<(DirTmp, NodeId)> = vec![(root, 0)];
-    while let Some((dir, id)) = stack.pop() {
-        let DirTmp { files, dirs, .. } = dir;
-        let mut children: Vec<NodeId> = Vec::with_capacity(files.len() + dirs.len());
-        for f in files {
-            children.push(nodes.len() as NodeId);
-            nodes.push(Node {
-                name: f.name,
-                size: f.size,
-                items: 1,
-                parent: id,
-                kind: f.kind,
-                category: f.category,
-                unreadable: false,
-                removed: false,
-                complete: true,
-                mtime: f.mtime,
-                children: Vec::new(),
-                cats: None,
-            });
-        }
-        for d in dirs {
-            let cid = nodes.len() as NodeId;
-            children.push(cid);
-            nodes.push(dir_node(&d, id));
-            stack.push((d, cid));
-        }
-        children.sort_by(|&a, &b| nodes[b as usize].size.cmp(&nodes[a as usize].size));
-        nodes[id as usize].children = children;
-    }
+    let total = root.nodes;
+    let mut nodes: Vec<Node> = Vec::with_capacity(total);
+    fill(root, 0, NO_PARENT, &mut nodes.spare_capacity_mut()[..total]);
+    // SAFETY: `fill` initialized exactly the first `total` slots.
+    unsafe { nodes.set_len(total) };
     Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished).with_meta(true, excluded)
+}
+
+/// Subtrees smaller than this are flattened on the current thread.
+const PARALLEL_FLATTEN: usize = 8192;
+
+/// Writes the subtree of `dir` into `out`, which has exactly `dir.nodes`
+/// slots and starts at node `id`: the folder, its files, then the subtree of
+/// each subfolder. Subtrees are independent, so large ones are written in
+/// parallel.
+fn fill(dir: DirTmp, id: NodeId, parent: NodeId, out: &mut [MaybeUninit<Node>]) {
+    debug_assert_eq!(out.len(), dir.nodes);
+    let parallel = dir.nodes >= PARALLEL_FLATTEN;
+    let mut node = dir_node(&dir, parent);
+    let DirTmp { files, dirs, .. } = dir;
+    let (head, rest) = out.split_at_mut(1);
+    let (file_slots, mut rest) = rest.split_at_mut(files.len());
+
+    // (size, id) of every child, in listing order: files, then folders.
+    let mut order: Vec<(u64, NodeId)> = Vec::with_capacity(files.len() + dirs.len());
+    let mut next = id + 1;
+    for (slot, f) in file_slots.iter_mut().zip(files) {
+        order.push((f.size, next));
+        next += 1;
+        slot.write(Node {
+            name: f.name,
+            size: f.size,
+            items: 1,
+            parent: id,
+            kind: f.kind,
+            category: f.category,
+            unreadable: false,
+            removed: false,
+            complete: true,
+            mtime: f.mtime,
+            children: Vec::new(),
+            cats: None,
+        });
+    }
+    let mut jobs = Vec::with_capacity(dirs.len());
+    for d in dirs {
+        let len = d.nodes;
+        let (slots, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        rest = tail;
+        order.push((d.size, next));
+        jobs.push((d, next, slots));
+        next += len as NodeId;
+    }
+    // Largest first; ties keep listing order.
+    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    node.children = order.into_iter().map(|(_, c)| c).collect();
+    head[0].write(node);
+
+    if parallel {
+        jobs.into_par_iter()
+            .for_each(|(d, cid, slots)| fill(d, cid, id, slots));
+    } else {
+        for (d, cid, slots) in jobs {
+            fill(d, cid, id, slots);
+        }
+    }
 }
 
 fn default_threads() -> usize {

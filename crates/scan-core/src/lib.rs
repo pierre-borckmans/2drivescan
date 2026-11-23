@@ -52,6 +52,58 @@ mod tests {
         scan(dir.path(), &ScanOptions::default(), &progress).unwrap()
     }
 
+    /// Big enough for the parallel part of the flattening (8192 nodes).
+    #[test]
+    fn large_trees_are_flattened_consistently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for a in 0..6 {
+            for b in 0..12 {
+                let folder = dir.path().join(format!("a{a}/b{b}"));
+                fs::create_dir_all(&folder).unwrap();
+                for f in 0..150 {
+                    let path = folder.join(format!("f{f}.txt"));
+                    fs::write(&path, vec![1u8; (f % 3) * 5000]).unwrap();
+                    let md = fs::symlink_metadata(&path).unwrap();
+                    expected.push((path.display().to_string(), listing::disk_size(&md)));
+                }
+            }
+        }
+        let tree = scan_sample(&dir);
+        assert_eq!(tree.stats().files, expected.len() as u64);
+
+        // Every node is reached exactly once, below the parent it names,
+        // and children come largest first and add up to their folder.
+        let mut seen = vec![false; tree.len()];
+        let mut files = Vec::new();
+        let mut stack = vec![tree.root()];
+        while let Some(id) = stack.pop() {
+            assert!(!seen[id as usize], "node {id} reached twice");
+            seen[id as usize] = true;
+            let n = tree.get(id).unwrap();
+            if n.kind == Kind::File {
+                files.push((tree.path_of(id).display().to_string(), n.size));
+            }
+            let mut below = 0;
+            let mut last = u64::MAX;
+            for &c in &n.children {
+                let child = tree.get(c).unwrap();
+                assert_eq!(child.parent, id);
+                assert!(child.size <= last, "children not sorted");
+                last = child.size;
+                below += child.size;
+            }
+            if id != tree.root() && n.kind == Kind::Dir {
+                assert!(n.size >= below);
+            }
+            stack.extend(n.children.iter().copied());
+        }
+        assert!(seen.iter().all(|&s| s), "unreachable nodes");
+        files.sort();
+        expected.sort();
+        assert_eq!(files, expected);
+    }
+
     #[test]
     fn scans_files_and_sizes() {
         let dir = sample();
