@@ -21,6 +21,13 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
   zoals de thuismap, `~/Library`, Programma's en Downloads zijn vergrendeld: ze tonen een klein slotje en kunnen
   niet in de Verzamelaar of naar de prullenmand. Binnen de mappen die alleen zelf vergrendeld zijn (Library,
   Downloads, ...) kan alles nog weg, dus de opruimsuggesties blijven werken.
+- **Opruimen voor ontwikkelaars.** Het tabblad **Opruimen** heeft een groep Ontwikkeltools met meer plekken:
+  Rust-`target`-mappen (alleen naast een `Cargo.toml`), virtuele Python-omgevingen (`.venv`/`venv` met een
+  `pyvenv.cfg`), `__pycache__`, apparaatondersteuning van Xcode, en de caches van Bun, Maven, VS Code, Hugging
+  Face- en LM Studio-modellen. Ruimte die een tool zelf beheert gaat nooit naar de prullenmand. Voor de
+  schijfkopie van Docker, de Nix-store, simulatorapparaten, Homebrew, pnpm, uv, Go, rustup, Ollama en de Android
+  SDK toont het tabblad de grootte en de opdracht die de ruimte vrijmaakt, met een knop **Kopieer opdracht**.
+  2DriveScan voert die opdrachten nooit zelf uit.
 
 ## 0.5.0 – 2026-11-08
 

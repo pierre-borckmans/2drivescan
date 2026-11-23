@@ -22,6 +22,12 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   the home folder, `~/Library`, Applications and Downloads are locked: they show a small lock and cannot be added to
   the Collector or moved to the Trash. Inside the folders that are only locked themselves (Library, Downloads, ...)
   everything can still be removed, so cleanup suggestions keep working.
+- **Developer cleanup.** The **Clean up** tab has a Developer tools group with more places: Rust `target` folders
+  (only next to a `Cargo.toml`), Python virtual environments (`.venv`/`venv` with a `pyvenv.cfg`), `__pycache__`,
+  Xcode device support files, and the caches of Bun, Maven, VS Code, Hugging Face and LM Studio models. Space that
+  a tool manages itself is never moved to the Trash. For Docker's disk image, the Nix store, simulator devices,
+  Homebrew, pnpm, uv, Go, rustup, Ollama and the Android SDK the tab shows the size and the command that frees it,
+  with a **Copy command** button. 2DriveScan never runs these commands itself.
 
 ## 0.5.0 – 2026-11-08
 

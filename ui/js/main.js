@@ -1372,27 +1372,39 @@ async function renderCleanup(body, token) {
     body.innerHTML = emptyState('broom', '', t('clean_none'));
     return;
   }
-  body.innerHTML =
-    intro +
-    list
-      .map((sg, i) => {
-        const key = sg.key === 'trash' && isWindows() ? 'trash_win' : sg.key;
-        const countText = sg.key !== 'node_modules' ? itemsLabel(sg.count) : sg.count === 1 ? t('clean_folders_one') : t('clean_folders', { n: count(sg.count) });
-        return `
+  const item = (sg, i) => {
+    const key = sg.key === 'trash' && isWindows() ? 'trash_win' : sg.key;
+    const folders = sg.folders || sg.key === 'node_modules';
+    const countText = sg.command ? '' : ` · ${folders ? (sg.count === 1 ? t('clean_folders_one') : t('clean_folders', { n: count(sg.count) })) : itemsLabel(sg.count)}`;
+    const iconName = sg.command ? 'terminal' : sg.info ? 'trash' : sg.key === 'old_downloads' ? 'download' : folders ? 'layers' : 'broom';
+    return `
         <div class="sugg">
-          <div class="sugg-icon">${icon(sg.info ? 'trash' : sg.key === 'old_downloads' ? 'download' : sg.key === 'node_modules' ? 'layers' : 'broom')}</div>
+          <div class="sugg-icon">${icon(iconName)}</div>
           <div class="sugg-text">
             <b>${esc(t(`s_${key}`))}</b>
             <p>${esc(t(`s_${key}_d`))}</p>
-            <span class="sugg-meta"><b>${esc(bytes(sg.size))}</b> · ${esc(countText)}</span>
+            <span class="sugg-meta"><b>${esc(bytes(sg.size))}</b>${esc(countText)}</span>
           </div>
+          ${sg.command ? `<div class="sugg-cmd"><code>${esc(sg.command)}</code></div>` : ''}
           <div class="sugg-actions">
+            ${sg.command ? `<button class="btn btn-sm" type="button" data-copy-cmd="${i}">${icon('copy')}${esc(t('clean_copy_cmd'))}</button>` : ''}
             ${sg.focus != null ? `<button class="btn btn-sm ghost" type="button" data-show="${i}">${esc(t('clean_show'))}</button>` : ''}
             ${sg.info ? '' : `<button class="btn btn-sm" type="button" data-collect="${i}">${icon('trash')}${esc(t('clean_collect'))}</button>`}
           </div>
         </div>`;
-      })
-      .join('');
+  };
+  const general = list.map((sg, i) => (sg.dev ? '' : item(sg, i))).join('');
+  const dev = list.map((sg, i) => (sg.dev ? item(sg, i) : '')).join('');
+  body.innerHTML =
+    intro +
+    general +
+    (dev ? `<h3 class="clean-group">${esc(t('clean_dev'))}</h3><p class="clean-intro">${esc(t('clean_dev_intro'))}</p>${dev}` : '');
+  body.querySelectorAll('[data-copy-cmd]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      await copyText(list[+b.dataset.copyCmd].command);
+      toast(t('clean_cmd_copied'));
+    }),
+  );
   body.querySelectorAll('[data-show]').forEach((b) =>
     b.addEventListener('click', () => {
       const sg = list[+b.dataset.show];

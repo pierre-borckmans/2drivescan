@@ -184,6 +184,21 @@ function makeTree(seed = 7) {
   const dl = byPath('Users/joost/Downloads');
   if (dl) for (const c of nodes[dl].children) if (nodes[c].mtime) nodes[c].mtime -= Math.round(rand() * 240 * DAY);
 
+  // Developer tools for the Clean up tab. Added last, so the rest of the
+  // demo disk stays the same.
+  const subdir = (parent, name) => nodes[parent].children.find((c) => nodes[c].name === name) ?? add(name, parent, 'dir').id;
+  const mkdirs = (path) => path.split('/').reduce(subdir, 0);
+  const home = 'Users/joost';
+  add('Docker.raw', mkdirs(`${home}/Library/Containers/com.docker.docker/Data/vms/0/data`), 'file', 18.4 * GB, CAT.app);
+  const devices = mkdirs(`${home}/Library/Developer/CoreSimulator/Devices`);
+  ['4C1F0A2E', '9B7D51C3', 'E2A86F04'].forEach((d, i) => add('data', subdir(devices, d), 'file', [3.1, 2.2, 1.4][i] * GB, CAT.app));
+  const mod = mkdirs(`${home}/go/pkg/mod`);
+  ['github.com', 'golang.org', 'google.golang.org'].forEach((d, i) => fill(nodes[subdir(mod, d)], [3.6, 1.1, 0.8][i] * GB, { code: 4, archive: 1 }, 12));
+  for (const p of ['aurora-web', 'tauri-playground', 'api-server']) add('Cargo.toml', byPath(`${home}/Developer/${p}`), 'file', 1800, CAT.code);
+  const venv = mkdirs(`${home}/Developer/ml-experiments/.venv`);
+  add('pyvenv.cfg', venv, 'file', 200, CAT.other);
+  fill(nodes[subdir(venv, 'lib')], 2.7 * GB, { app: 3, code: 2 }, 20);
+
   // Aggregate sizes bottom-up and sort children.
   const finalize = (id) => {
     const n = nodes[id];
@@ -417,7 +432,7 @@ export function createMock() {
       hiddenBytes = Math.max(0, used - nodes[0].size);
       if (hiddenBytes > 0) {
         // Like the real app on macOS: other APFS volumes on the disk get their own slice.
-        const parts = vol.file_system === 'apfs' ? [['Preboot', 7.4 * GB], ['VM', 3.2 * GB], ['Recovery', 1.3 * GB], ['Update', 0.6 * GB]] : [];
+        const parts = vol.file_system === 'apfs' ? [['Preboot', 7.4 * GB], ['Nix Store', 6.8 * GB], ['VM', 3.2 * GB], ['Recovery', 1.3 * GB], ['Update', 0.6 * GB]] : [];
         let left = hiddenBytes;
         for (const [name, want] of [...parts, ['Hidden space', Infinity]]) {
           const size = Math.round(Math.min(want, left));
@@ -443,7 +458,7 @@ export function createMock() {
   ]);
 
   const VOLUMES = [
-    { name: 'Macintosh HD', mount_point: '/', total: 994.66 * GB, available: 431.2 * GB, file_system: 'apfs', removable: false, kind: 'ssd', is_root: true },
+    { name: 'Macintosh HD', mount_point: '/', total: 994.66 * GB, available: 395.2 * GB, file_system: 'apfs', removable: false, kind: 'ssd', is_root: true },
     { name: 'Backup', mount_point: '/Volumes/Backup', total: 2000.4 * GB, available: 1213.9 * GB, file_system: 'apfs', removable: true, kind: 'hdd', is_root: false },
     { name: 'Samsung T7', mount_point: '/Volumes/Samsung T7', total: 1000.2 * GB, available: 402.7 * GB, file_system: 'exfat', removable: true, kind: 'ssd', is_root: false },
   ];
@@ -624,34 +639,57 @@ export function createMock() {
     cleanup_suggestions: () => {
       const home = '/Users/joost';
       const out = [];
-      const place = (key, rel, info = false) => {
+      // Same rules as src-tauri/src/cleanup.rs (a few of the macOS places).
+      const base = { truncated: false, folders: false, command: null, dev: false };
+      const place = (key, rel, { info = false, command = null, dev = false } = {}) => {
         const id = findPath(`${home}/${rel}`);
         if (id == null) return;
-        const kids = nodes[id].children.filter((c) => !nodes[c].removed);
-        out.push({ key, focus: id, path: pathOf(id), size: nodes[id].size, count: kids.length, ids: info ? [] : kids, truncated: false, info });
+        const n = nodes[id];
+        const file = n.kind !== 'dir';
+        const kids = file ? [] : n.children.filter((c) => !nodes[c].removed);
+        info = info || command != null;
+        dev = dev || command != null;
+        out.push({ ...base, key, focus: file ? n.parent : id, path: pathOf(id), size: n.size, count: file ? 1 : kids.length, ids: info ? [] : kids, info, command, dev });
       };
       place('caches', 'Library/Caches');
-      place('xcode_derived', 'Library/Developer/Xcode/DerivedData');
       place('ios_backups', 'Library/Application Support/MobileSync/Backup');
-      place('trash', '.Trash', true);
-      const nm = [];
-      const walk = (id) => {
-        for (const c of nodes[id].children) {
-          const n = nodes[c];
-          if (n.removed || n.kind !== 'dir') continue;
-          if (n.name === 'node_modules') nm.push(n);
-          else walk(c);
-        }
+      place('trash', '.Trash', { info: true });
+      place('xcode_derived', 'Library/Developer/Xcode/DerivedData', { dev: true });
+      place('device_support', 'Library/Developer/Xcode/iOS DeviceSupport', { dev: true });
+      place('simulators', 'Library/Developer/CoreSimulator/Devices', { command: 'xcrun simctl delete unavailable' });
+      place('docker', 'Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw', { command: 'docker system prune' });
+      place('homebrew', 'Library/Caches/Homebrew', { command: 'brew cleanup --prune=all' });
+      place('go_modules', 'go/pkg/mod', { command: 'go clean -modcache' });
+      const nix = rootId === 0 && nodes[0].children.map((c) => nodes[c]).find((n) => n.kind === 'hidden' && n.name === 'Nix Store');
+      if (nix) out.push({ ...base, key: 'nix_store', focus: null, path: null, size: nix.size, count: 1, ids: [], info: true, command: 'nix-collect-garbage -d', dev: true });
+      const holds = (n, name) => n.children.some((c) => nodes[c].kind !== 'dir' && nodes[c].name === name && !nodes[c].removed);
+      const outermost = (match) => {
+        const found = [];
+        const walk = (id) => {
+          for (const c of nodes[id].children) {
+            const n = nodes[c];
+            if (n.removed || n.kind !== 'dir') continue;
+            if (match(n)) found.push(n);
+            else if (n.name !== 'node_modules' && n.name !== '.git' && !holds(n, 'pyvenv.cfg')) walk(c);
+          }
+        };
+        walk(rootId);
+        return found.sort((a, b) => b.size - a.size);
       };
-      walk(rootId);
-      if (nm.length) out.push({ key: 'node_modules', focus: null, path: null, size: nm.reduce((s, n) => s + n.size, 0), count: nm.length, ids: nm.map((n) => n.id), truncated: false, info: false });
+      const folders = (key, match) => {
+        const found = outermost(match);
+        if (found.length) out.push({ ...base, key, focus: null, path: null, size: found.reduce((s, n) => s + n.size, 0), count: found.length, ids: found.map((n) => n.id), info: false, folders: true, dev: true });
+      };
+      folders('node_modules', (n) => n.name === 'node_modules');
+      folders('cargo_target', (n) => n.name === 'target' && holds(nodes[n.parent], 'Cargo.toml'));
+      folders('python_venv', (n) => (n.name === '.venv' || n.name === 'venv') && holds(n, 'pyvenv.cfg'));
       const dl = findPath(`${home}/Downloads`);
       if (dl != null) {
         const cutoff = Date.now() - 90 * 86_400_000;
         const old = [];
         descendants(dl, (n) => n.kind === 'file' && n.mtime && n.mtime < cutoff && old.push(n));
         old.sort((a, b) => b.size - a.size);
-        if (old.length) out.push({ key: 'old_downloads', focus: dl, path: pathOf(dl), size: old.reduce((s, n) => s + n.size, 0), count: old.length, ids: old.map((n) => n.id), truncated: false, info: false });
+        if (old.length) out.push({ ...base, key: 'old_downloads', focus: dl, path: pathOf(dl), size: old.reduce((s, n) => s + n.size, 0), count: old.length, ids: old.map((n) => n.id), truncated: false, info: false });
       }
       return out.filter((x) => x.size >= 20 * MB).sort((a, b) => b.size - a.size);
     },
