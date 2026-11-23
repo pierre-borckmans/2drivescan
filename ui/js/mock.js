@@ -683,6 +683,32 @@ export function createMock() {
       window.open(url, '_blank');
       return null;
     },
+    // Like diskutil on a Mac with Time Machine and a pending macOS update.
+    space_details: ({ path }) => {
+      const vol = VOLUMES.find((v) => v.mount_point === path);
+      if (!vol || vol.file_system !== 'apfs') return { purgeable: null, snapshots: null };
+      const pad = (n) => String(n).padStart(2, '0');
+      const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      const tm = (hoursAgo, suffix) => {
+        const d = new Date(Date.now() - hoursAgo * 3600 * 1000);
+        d.setMinutes(12, 40, 0);
+        const date = local(d);
+        const stamp = date.replace('T', '-').replace(/:/g, '');
+        return { name: `com.apple.TimeMachine.${stamp}.${suffix}`, kind: suffix === 'local' ? 'time_machine' : 'time_machine_backup', date, purgeable: suffix === 'local' };
+      };
+      if (path !== '/') return { purgeable: 0, snapshots: [tm(30, 'backup'), tm(6, 'backup'), tm(1, 'backup')] };
+      return {
+        purgeable: 18.4 * GB,
+        snapshots: [
+          { name: 'com.apple.os.update-0123456789ABCDEF0123456789ABCDEF', kind: 'system', date: null, purgeable: false },
+          { name: 'com.apple.os.update-FEDCBA9876543210FEDCBA9876543210', kind: 'update', date: null, purgeable: false },
+          { name: 'com.apple.os.update-MSUPrepareUpdate', kind: 'update', date: null, purgeable: false },
+          tm(5, 'local'),
+          tm(3, 'local'),
+          tm(1, 'local'),
+        ],
+      };
+    },
     trash_nodes: ({ ids }) => {
       const set = new Set(ids);
       const removed = [];

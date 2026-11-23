@@ -400,13 +400,13 @@ pub fn hidden_parts(volume: &Volume) -> Vec<(String, u64)> {
 }
 
 #[cfg(target_os = "macos")]
-mod apfs {
+pub(crate) mod apfs {
     use std::path::Path;
     use std::process::Command;
 
     use plist::{Dictionary, Value};
 
-    fn diskutil(args: &[&str]) -> Option<Dictionary> {
+    pub(crate) fn diskutil(args: &[&str]) -> Option<Dictionary> {
         let out = Command::new("/usr/sbin/diskutil")
             .args(args)
             .output()
@@ -421,7 +421,7 @@ mod apfs {
 
     /// The APFS volume mounted at `mount` (the volume itself when a snapshot
     /// of it is mounted, as with the macOS system volume) and its container.
-    fn volume_at(mount: &Path) -> Option<(String, String)> {
+    pub(crate) fn volume_at(mount: &Path) -> Option<(String, String)> {
         let info = diskutil(&["info", "-plist", mount.to_str()?])?;
         let container = info.get("APFSContainerReference")?.as_string()?.to_string();
         let mut dev = info.get("DeviceIdentifier")?.as_string()?.to_string();
