@@ -13,15 +13,31 @@
 //! checked for identical results.
 //!
 //! Single runs, for A/B scripts (see `scripts/bench-ab.sh`):
-//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE]
+//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE] [--post] [--allocs]
+//!
+//! `ms` is the scan alone; `load_ms` (reading the previous scan) and
+//! `drop_ms` (freeing it) are what the app adds around it before it reports
+//! the scan as done. `--post` also times what follows in the app: hidden
+//! space, the first view, saving, and loading the saved scan back.
+//! `--allocs` counts heap allocations during the scan (slower; separate run).
+//!
+//! The ceiling, on macOS: the same parallel walk with nothing but
+//! `getattrlistbulk` calls (same attributes, same threads) and no tree:
+//!   bench <path> --raw [--threads N] [--min-attrs] [--openat [--known-count]]
+//! `--min-attrs` asks only for names, devices and types; `--openat` opens
+//! subfolders relative to their parent's descriptor; `--known-count` (with
+//! `--openat`) also asks for each folder's entry count, skips empty folders
+//! and the last, empty `getattrlistbulk` call.
 //!
 //! The second form writes a reproducible synthetic tree (default 1,000,000
 //! files) with deep and wide folders (about 9 files per folder, as on a
 //! typical startup disk), mixed extensions, small non-empty files
 //! and some hard links.
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,6 +55,12 @@ struct Args {
     previous: Option<PathBuf>,
     /// Save the result of a single run here (to prepare `--previous`).
     save: Option<PathBuf>,
+    post: bool,
+    allocs: bool,
+    raw: bool,
+    min_attrs: bool,
+    openat: bool,
+    known_count: bool,
 }
 
 fn parse() -> Args {
@@ -51,6 +73,12 @@ fn parse() -> Args {
         single: false,
         previous: None,
         save: None,
+        post: false,
+        allocs: false,
+        raw: false,
+        min_attrs: false,
+        openat: false,
+        known_count: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -65,6 +93,12 @@ fn parse() -> Args {
             "--single" => out.single = true,
             "--previous" => out.previous = Some(args.next().expect("--previous FILE").into()),
             "--save" => out.save = Some(args.next().expect("--save FILE").into()),
+            "--post" => out.post = true,
+            "--allocs" => out.allocs = true,
+            "--raw" => out.raw = true,
+            "--min-attrs" => out.min_attrs = true,
+            "--openat" => out.openat = true,
+            "--known-count" => out.known_count = true,
             p => out.path = PathBuf::from(p),
         }
     }
@@ -77,6 +111,9 @@ fn main() {
     }
     let args = parse();
     let root = std::fs::canonicalize(&args.path).expect("path");
+    if args.raw {
+        return raw::run(&root, &args);
+    }
     if args.single {
         return single(&root, &args);
     }
@@ -145,32 +182,101 @@ fn options(args: &Args, previous: Option<Tree>) -> ScanOptions {
 }
 
 fn single(root: &Path, args: &Args) {
+    let t = Instant::now();
     let previous = args
         .previous
         .as_ref()
         .map(|p| store::load(p).expect("load previous scan"));
+    let load_ms = ms(t);
     let progress = Progress::new();
-    let opts = options(args, previous);
+    let mut opts = options(args, previous);
+    COUNTING.store(args.allocs, Ordering::Relaxed);
     let t = Instant::now();
-    let tree = scan(root, &opts, &progress).expect("scan failed");
+    let mut tree = scan(root, &opts, &progress).expect("scan failed");
     let elapsed = t.elapsed();
+    COUNTING.store(false, Ordering::Relaxed);
+    let t = Instant::now();
+    opts.previous = None;
+    let drop_ms = ms(t);
     let s = tree.stats();
-    println!(
-        "ms={:.1} files={} dirs={} bytes={} nodes={} files_per_s={:.0} reused={} rss_mb={:.0} fingerprint={:016x}",
+    let mut line = format!(
+        "ms={:.1} load_ms={load_ms:.1} drop_ms={drop_ms:.1} files={} dirs={} bytes={} nodes={} files_per_s={:.0} reused={} rss_mb={:.0}",
         elapsed.as_secs_f64() * 1000.0,
         s.files,
         s.dirs,
         s.size,
         tree.len(),
         s.files as f64 / elapsed.as_secs_f64(),
-        progress.reused.load(std::sync::atomic::Ordering::Relaxed),
+        progress.reused.load(Ordering::Relaxed),
         peak_rss() as f64 / 1e6,
-        fingerprint(&tree),
     );
+    if args.allocs {
+        line += &format!(" allocs={}", ALLOCS.load(Ordering::Relaxed));
+    }
+    line += &format!(" fingerprint={:016x}", fingerprint(&tree));
+    if args.post {
+        let t = Instant::now();
+        tree.add_hidden_space(1 << 30, &[("Other volume".into(), 1 << 29)]);
+        let hidden_ms = ms(t);
+        let t = Instant::now();
+        let view = tree.view(tree.root(), 8, 0.5 / 360.0).expect("view");
+        let view_ms = ms(t);
+        let file = std::env::temp_dir().join(format!("2drivescan-post-{}.2ds", std::process::id()));
+        let t = Instant::now();
+        store::save(&tree, &file, 0).expect("save");
+        let save_ms = ms(t);
+        let mb = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
+        let t = Instant::now();
+        let back = store::load(&file).expect("load");
+        let reload_ms = ms(t);
+        let _ = std::fs::remove_file(&file);
+        let t = Instant::now();
+        drop(back);
+        let free_ms = ms(t);
+        line += &format!(
+            " hidden_ms={hidden_ms:.1} view_ms={view_ms:.1} view_children={} save_ms={save_ms:.1} save_mb={mb:.1} reload_ms={reload_ms:.1} free_ms={free_ms:.1}",
+            view.children.len()
+        );
+    }
+    println!("{line}");
     if let Some(file) = &args.save {
         store::save(&tree, file, 0).expect("save");
     }
 }
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Counts heap allocations (including reallocations) while `COUNTING` is set.
+struct CountingAlloc;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: forwards every call to the system allocator unchanged.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 /// Order-independent hash of every node and its path, plus a check that
 /// children are sorted by size.
@@ -346,4 +452,238 @@ fn generate() {
         links.len(),
         t.elapsed()
     );
+}
+
+/// The ceiling: a parallel walk that only lists folders.
+#[cfg(target_os = "macos")]
+mod raw {
+    use super::{ms, Args};
+    use rayon::prelude::*;
+    use std::cell::RefCell;
+    use std::ffi::{c_char, c_void, CString};
+    use std::fs::File;
+    use std::os::raw::c_int;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    extern "C" {
+        fn getattrlistbulk(
+            dirfd: c_int,
+            attr_list: *mut c_void,
+            attr_buf: *mut c_void,
+            attr_buf_size: usize,
+            options: u64,
+        ) -> c_int;
+        fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 256 * 1024]);
+    }
+
+    struct Counts {
+        entries: AtomicU64,
+        dirs: AtomicU64,
+        failed: AtomicU64,
+    }
+
+    pub fn run(root: &Path, args: &Args) {
+        let threads = if args.threads == 0 {
+            // The scanner's default before tuning.
+            (std::thread::available_parallelism().map_or(4, |n| n.get()) * 2).clamp(4, 32)
+        } else {
+            args.threads
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool");
+        let counts = Counts {
+            entries: AtomicU64::new(0),
+            dirs: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        };
+        let t = Instant::now();
+        if args.openat {
+            raise_fd_limit();
+            let dir = File::open(root).expect("open root");
+            let opts = Opts {
+                min: args.min_attrs,
+                count: args.known_count,
+            };
+            pool.install(|| visit_at(dir, &counts, opts, u32::MAX));
+        } else {
+            pool.install(|| visit(root.to_path_buf(), &counts, args.min_attrs));
+        }
+        let elapsed = ms(t);
+        let entries = counts.entries.load(Ordering::Relaxed);
+        println!(
+            "ms={elapsed:.1} threads={threads} entries={entries} dirs={} failed={} entries_per_s={:.0}",
+            counts.dirs.load(Ordering::Relaxed),
+            counts.failed.load(Ordering::Relaxed),
+            entries as f64 / elapsed * 1000.0
+        );
+    }
+
+    fn visit(path: PathBuf, counts: &Counts, min: bool) {
+        counts.dirs.fetch_add(1, Ordering::Relaxed);
+        let Ok(dir) = File::open(&path) else { return };
+        let mut subdirs = Vec::new();
+        let opts = Opts { min, count: false };
+        list(&dir, counts, opts, u32::MAX, |name, _| {
+            subdirs.push(path.join(std::str::from_utf8(name).unwrap_or("?")))
+        });
+        drop(dir);
+        subdirs.into_par_iter().for_each(|p| visit(p, counts, min));
+    }
+
+    /// Opens subfolders relative to their parent instead of by full path.
+    /// With `count`, each folder's entry count comes with its parent's
+    /// listing: empty folders are not opened and the final empty
+    /// getattrlistbulk call is skipped.
+    fn visit_at(dir: File, counts: &Counts, opts: Opts, expected: u32) {
+        counts.dirs.fetch_add(1, Ordering::Relaxed);
+        let mut subdirs = Vec::new();
+        list(&dir, counts, opts, expected, |name, n| {
+            subdirs.push((CString::new(name).expect("name"), n))
+        });
+        subdirs.into_par_iter().for_each(|(name, n)| {
+            if opts.count && n == 0 {
+                counts.dirs.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            // SAFETY: plain system call with a valid fd and C string.
+            let fd = unsafe {
+                openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: we own the new descriptor.
+                let expected = if opts.count { n } else { u32::MAX };
+                visit_at(unsafe { File::from_raw_fd(fd) }, counts, opts, expected);
+            } else {
+                counts.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// Parents stay open while their subfolders are read.
+    fn raise_fd_limit() {
+        #[repr(C)]
+        struct Rlimit {
+            cur: u64,
+            max: u64,
+        }
+        extern "C" {
+            fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
+            fn setrlimit(resource: c_int, rlp: *const Rlimit) -> c_int;
+        }
+        const RLIMIT_NOFILE: c_int = 8;
+        let mut lim = Rlimit { cur: 0, max: 0 };
+        // SAFETY: plain system calls with a valid struct.
+        unsafe {
+            if getrlimit(RLIMIT_NOFILE, &mut lim) == 0 {
+                lim.cur = lim.max.min(10240);
+                setrlimit(RLIMIT_NOFILE, &lim);
+            }
+        }
+    }
+
+    const O_RDONLY: c_int = 0;
+    const O_NOFOLLOW: c_int = 0x100;
+    const O_DIRECTORY: c_int = 0x100000;
+    const O_CLOEXEC: c_int = 0x1000000;
+
+    #[derive(Clone, Copy)]
+    struct Opts {
+        min: bool,
+        count: bool,
+    }
+
+    fn list(
+        dir: &File,
+        counts: &Counts,
+        opts: Opts,
+        expected: u32,
+        mut on_dir: impl FnMut(&[u8], u32),
+    ) {
+        let min = opts.min;
+        let mut seen = 0u32;
+        let mut attrs = AttrList {
+            bitmapcount: 5,
+            reserved: 0,
+            // RETURNED_ATTRS | NAME | DEVID | OBJTYPE (| MODTIME | FILEID)
+            commonattr: if min {
+                0x8000_0000 | 0x1 | 0x2 | 0x8
+            } else {
+                0x8000_0000 | 0x1 | 0x2 | 0x8 | 0x400 | 0x0200_0000
+            },
+            volattr: 0,
+            // ENTRYCOUNT
+            dirattr: if opts.count { 0x2 } else { 0 },
+            // LINKCOUNT | ALLOCSIZE
+            fileattr: if min { 0 } else { 0x1 | 0x4 },
+            forkattr: 0,
+        };
+        BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            while seen < expected {
+                // SAFETY: both buffers outlive the call.
+                let n = unsafe {
+                    getattrlistbulk(
+                        dir.as_raw_fd(),
+                        (&mut attrs as *mut AttrList).cast(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                let mut off = 0;
+                for _ in 0..n {
+                    let e = &buf[off..];
+                    let word = |at: usize| u32::from_ne_bytes(e[at..at + 4].try_into().unwrap());
+                    // Name reference at 24, device at 32, object type at 36.
+                    if word(36) == 2 {
+                        let start = 24 + word(24) as i32 as usize;
+                        // Directory attributes follow the common ones.
+                        let n = if opts.count {
+                            word(if min { 40 } else { 64 })
+                        } else {
+                            0
+                        };
+                        on_dir(&e[start..start + word(28) as usize - 1], n);
+                    }
+                    off += word(0) as usize;
+                }
+                counts.entries.fetch_add(n as u64, Ordering::Relaxed);
+                seen = seen.saturating_add(n as u32);
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod raw {
+    pub fn run(_root: &std::path::Path, _args: &super::Args) {
+        eprintln!("--raw is macOS only");
+    }
 }
