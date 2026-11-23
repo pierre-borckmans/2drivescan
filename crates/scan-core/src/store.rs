@@ -430,7 +430,8 @@ pub fn load(path: &Path) -> io::Result<Tree> {
             removed: false,
             complete: head[1] & FLAG_COMPLETE != 0,
             mtime,
-            children: Vec::new(),
+            // The count comes from the file: only a hint, capped.
+            children: Vec::with_capacity(child_count.min(4096) as usize),
             cats: (kind == Kind::Dir).then(|| Box::new([0u64; CATEGORY_COUNT])),
         });
         if parent != NO_PARENT {
