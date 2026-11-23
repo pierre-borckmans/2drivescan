@@ -2914,6 +2914,37 @@ kbd {
   margin-top: 6px;
 }
 
+.sugg-cmd {
+  grid-column: 2;
+  margin-top: 4px;
+}
+
+.sugg-cmd code {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--panel-strong);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: pre;
+  user-select: all;
+}
+
+.clean-group {
+  margin: 18px 8px 2px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clean-group + .clean-intro {
+  margin-top: 2px;
+}
+
 .citem.more {
   color: var(--text-3);
   padding-right: 10px;

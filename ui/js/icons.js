@@ -43,6 +43,7 @@ export const icons = {
   broom: svg('<path d="M19 3 11.5 10.5"/><path d="M9.5 9.5c-2 .5-4 2-5 4l6 6c2-1 3.5-3 4-5z"/><path d="m6.5 16.5-2 2M9 18.5l-1.5 2"/>'),
   ban: svg('<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>'),
   pie: svg('<path d="M21 12A9 9 0 1 1 12 3"/><path d="M12 3a9 9 0 0 1 9 9h-9z"/>'),
+  terminal: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>'),
 };
 
 export function icon(name, cls = '') {

@@ -52,7 +52,7 @@ return [
             'speed' => ['Fast. Really fast.', 'A parallel scanner written in Rust reads hundreds of thousands of files per second, counts the space files actually take on disk and never downloads files that only live in iCloud or other cloud folders.'],
             'changes' => ['See what changed', 'Compare with your previous scan: what grew, what shrank and what is new, in the list and right in the chart.'],
             'duplicates' => ['Find duplicate files', 'Files with exactly the same contents, compared by what is in them rather than their names. Keep one copy, collect the rest.'],
-            'cleanup' => ['Cleanup suggestions', 'Caches, build output, old phone backups, old downloads and the Trash, with their sizes. Only suggestions: you decide.'],
+            'cleanup' => ['Cleanup suggestions', 'Caches, build output, old phone backups, old downloads and the Trash, with their sizes. Developers also get Rust target folders, Python virtual environments, Docker, Nix and simulators, with the exact command for space a tool manages itself. Only suggestions: you decide.'],
             'largest' => ['Find the big stuff', 'Sorted folder lists, the largest files anywhere below the current folder, file type colors and instant search.'],
             'hidden' => ['Hidden space, explained', 'Space that no folder accounts for gets its own segment. On a Mac, the other volumes on the disk (Preboot, Recovery, VM and the like) show up by name, so the numbers finally add up.'],
             'saved' => ['Scans are saved', 'Reopen your last scan instantly. A rescan only reads the folders that changed, and an interrupted scan continues where it stopped.'],

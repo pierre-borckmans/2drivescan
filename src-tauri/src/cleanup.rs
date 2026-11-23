@@ -1,14 +1,17 @@
 //! Cleanup suggestions: well-known places where space piles up (caches,
-//! build output, old phone backups, the Trash, old downloads).
+//! build output, old phone backups, the Trash, old downloads, developer
+//! tools).
 //!
 //! Suggestions come from the scan that is open; nothing extra is read from
 //! disk. They are only suggestions: the user reviews them in the Collector,
-//! and anything removed goes to the Trash.
+//! and anything removed goes to the Trash. Space that a tool manages itself
+//! (Docker's disk image, the Nix store, simulators) is never trashed: those
+//! suggestions show the command that frees it, for the user to run.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use scan_core::{Kind, NodeId, Tree};
+use scan_core::{Kind, Node, NodeId, Tree};
 use serde::Serialize;
 
 /// Suggestions smaller than this are not worth showing.
@@ -22,12 +25,23 @@ const OLD_DOWNLOAD_DAYS: u64 = 90;
 enum Rule {
     /// Everything inside the folder can go; the folder itself stays.
     Contents,
-    /// Shown for information only (the Trash: empty it in Finder/Explorer).
+    /// Shown for information only: the size of the file or folder (the Trash:
+    /// empty it in Finder/Explorer; with a command: a tool frees it).
     Info,
     /// Every outermost folder with this name below the scan root.
     Named(&'static str),
+    /// Every outermost folder with this name that has a file with the second
+    /// name next to it (Cargo's `target` next to `Cargo.toml`).
+    NextTo(&'static str, &'static str),
+    /// Every outermost folder with one of these names that holds a file with
+    /// the second name (a Python virtual environment holds `pyvenv.cfg`).
+    Holding(&'static [&'static str], &'static str),
     /// Files in the folder (and below) not modified for a while.
     OldFiles(u64),
+    /// Another volume on the same disk (APFS), counted in the hidden space of
+    /// a scan of the startup disk.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Volume(&'static str),
 }
 
 struct Place {
@@ -35,153 +49,231 @@ struct Place {
     /// Relative to the home folder, or absolute when starting with `/` or a drive.
     path: &'static str,
     rule: Rule,
+    /// Command that frees the space (the app never runs it).
+    command: Option<&'static str>,
+    /// Belongs to developer tools (shown in its own group).
+    dev: bool,
 }
+
+const fn place(key: &'static str, path: &'static str, rule: Rule) -> Place {
+    Place {
+        key,
+        path,
+        rule,
+        command: None,
+        dev: false,
+    }
+}
+
+/// Developer files that can go to the Trash.
+const fn dev(key: &'static str, path: &'static str, rule: Rule) -> Place {
+    Place {
+        key,
+        path,
+        rule,
+        command: None,
+        dev: true,
+    }
+}
+
+/// Space a developer tool manages: shown with the command that frees it.
+const fn tool(key: &'static str, path: &'static str, command: &'static str) -> Place {
+    Place {
+        key,
+        path,
+        rule: Rule::Info,
+        command: Some(command),
+        dev: true,
+    }
+}
+
+const PYTHON_VENV: Rule = Rule::Holding(&[".venv", "venv"], "pyvenv.cfg");
+const CARGO_TARGET: Rule = Rule::NextTo("target", "Cargo.toml");
+const DOCKER_PRUNE: &str = "docker system prune";
+#[cfg(not(windows))]
+const NIX_GC: &str = "nix-collect-garbage -d";
 
 #[cfg(target_os = "macos")]
 const PLACES: &[Place] = &[
+    place("caches", "Library/Caches", Rule::Contents),
+    place("logs", "Library/Logs", Rule::Contents),
+    place(
+        "ios_backups",
+        "Library/Application Support/MobileSync/Backup",
+        Rule::Contents,
+    ),
+    place(
+        "old_downloads",
+        "Downloads",
+        Rule::OldFiles(OLD_DOWNLOAD_DAYS),
+    ),
+    place("trash", ".Trash", Rule::Info),
+    dev(
+        "xcode_derived",
+        "Library/Developer/Xcode/DerivedData",
+        Rule::Contents,
+    ),
+    dev(
+        "xcode_archives",
+        "Library/Developer/Xcode/Archives",
+        Rule::Contents,
+    ),
+    dev(
+        "device_support",
+        "Library/Developer/Xcode/iOS DeviceSupport",
+        Rule::Contents,
+    ),
+    dev(
+        "device_support_watch",
+        "Library/Developer/Xcode/watchOS DeviceSupport",
+        Rule::Contents,
+    ),
+    dev(
+        "device_support_tv",
+        "Library/Developer/Xcode/tvOS DeviceSupport",
+        Rule::Contents,
+    ),
+    dev(
+        "simulator_caches",
+        "Library/Developer/CoreSimulator/Caches",
+        Rule::Contents,
+    ),
+    tool(
+        "simulators",
+        "Library/Developer/CoreSimulator/Devices",
+        "xcrun simctl delete unavailable",
+    ),
+    tool(
+        "docker",
+        "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+        DOCKER_PRUNE,
+    ),
     Place {
-        key: "caches",
-        path: "Library/Caches",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "logs",
-        path: "Library/Logs",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "xcode_derived",
-        path: "Library/Developer/Xcode/DerivedData",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "xcode_archives",
-        path: "Library/Developer/Xcode/Archives",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "simulator_caches",
-        path: "Library/Developer/CoreSimulator/Caches",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "ios_backups",
-        path: "Library/Application Support/MobileSync/Backup",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "npm_cache",
-        path: ".npm/_cacache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "gradle_cache",
-        path: ".gradle/caches",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "cargo_cache",
-        path: ".cargo/registry/cache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "node_modules",
+        key: "nix_store",
         path: "",
-        rule: Rule::Named("node_modules"),
+        rule: Rule::Volume("Nix Store"),
+        command: Some(NIX_GC),
+        dev: true,
     },
-    Place {
-        key: "old_downloads",
-        path: "Downloads",
-        rule: Rule::OldFiles(OLD_DOWNLOAD_DAYS),
-    },
-    Place {
-        key: "trash",
-        path: ".Trash",
-        rule: Rule::Info,
-    },
+    tool("nix_store", "/nix/store", NIX_GC),
+    tool(
+        "homebrew",
+        "Library/Caches/Homebrew",
+        "brew cleanup --prune=all",
+    ),
+    tool("pnpm_store", "Library/pnpm/store", "pnpm store prune"),
+    tool("uv_cache", ".cache/uv", "uv cache clean"),
+    tool("go_build", "Library/Caches/go-build", "go clean -cache"),
+    tool("go_modules", "go/pkg/mod", "go clean -modcache"),
+    tool("rustup", ".rustup/toolchains", "rustup toolchain list"),
+    tool("ollama", ".ollama/models", "ollama list"),
+    tool(
+        "android_images",
+        "Library/Android/sdk/system-images",
+        "sdkmanager --list_installed",
+    ),
+    tool("android_avd", ".android/avd", "avdmanager list avd"),
+    dev("npm_cache", ".npm/_cacache", Rule::Contents),
+    dev("bun_cache", ".bun/install/cache", Rule::Contents),
+    dev("gradle_cache", ".gradle/caches", Rule::Contents),
+    dev("maven_repo", ".m2/repository", Rule::Contents),
+    dev("cargo_cache", ".cargo/registry/cache", Rule::Contents),
+    dev("huggingface", ".cache/huggingface", Rule::Contents),
+    dev("lm_studio", ".lmstudio/models", Rule::Contents),
+    dev("lm_studio", ".cache/lm-studio/models", Rule::Contents),
+    dev(
+        "vscode_cache",
+        "Library/Application Support/Code/CachedData",
+        Rule::Contents,
+    ),
+    dev("node_modules", "", Rule::Named("node_modules")),
+    dev("cargo_target", "", CARGO_TARGET),
+    dev("python_venv", "", PYTHON_VENV),
+    dev("pycache", "", Rule::Named("__pycache__")),
 ];
 
 #[cfg(target_os = "windows")]
 const PLACES: &[Place] = &[
-    Place {
-        key: "temp",
-        path: "AppData/Local/Temp",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "crash_dumps",
-        path: "AppData/Local/CrashDumps",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "npm_cache",
-        path: "AppData/Local/npm-cache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "gradle_cache",
-        path: ".gradle/caches",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "cargo_cache",
-        path: ".cargo/registry/cache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "node_modules",
-        path: "",
-        rule: Rule::Named("node_modules"),
-    },
-    Place {
-        key: "old_downloads",
-        path: "Downloads",
-        rule: Rule::OldFiles(OLD_DOWNLOAD_DAYS),
-    },
-    Place {
-        key: "trash",
-        path: "C:/$Recycle.Bin",
-        rule: Rule::Info,
-    },
+    place("temp", "AppData/Local/Temp", Rule::Contents),
+    place("crash_dumps", "AppData/Local/CrashDumps", Rule::Contents),
+    place(
+        "old_downloads",
+        "Downloads",
+        Rule::OldFiles(OLD_DOWNLOAD_DAYS),
+    ),
+    place("trash", "C:/$Recycle.Bin", Rule::Info),
+    tool("docker", "AppData/Local/Docker/wsl", DOCKER_PRUNE),
+    tool("pnpm_store", "AppData/Local/pnpm/store", "pnpm store prune"),
+    tool("uv_cache", "AppData/Local/uv/cache", "uv cache clean"),
+    tool("go_build", "AppData/Local/go-build", "go clean -cache"),
+    tool("go_modules", "go/pkg/mod", "go clean -modcache"),
+    tool("rustup", ".rustup/toolchains", "rustup toolchain list"),
+    tool("ollama", ".ollama/models", "ollama list"),
+    tool(
+        "android_images",
+        "AppData/Local/Android/Sdk/system-images",
+        "sdkmanager --list_installed",
+    ),
+    tool("android_avd", ".android/avd", "avdmanager list avd"),
+    dev("npm_cache", "AppData/Local/npm-cache", Rule::Contents),
+    dev("yarn_cache", "AppData/Local/Yarn/Cache", Rule::Contents),
+    dev("pip_cache", "AppData/Local/pip/Cache", Rule::Contents),
+    dev("bun_cache", ".bun/install/cache", Rule::Contents),
+    dev("gradle_cache", ".gradle/caches", Rule::Contents),
+    dev("maven_repo", ".m2/repository", Rule::Contents),
+    dev("cargo_cache", ".cargo/registry/cache", Rule::Contents),
+    dev("jetbrains_cache", "AppData/Local/JetBrains", Rule::Contents),
+    dev("huggingface", ".cache/huggingface", Rule::Contents),
+    dev("lm_studio", ".lmstudio/models", Rule::Contents),
+    dev("lm_studio", ".cache/lm-studio/models", Rule::Contents),
+    dev(
+        "vscode_cache",
+        "AppData/Roaming/Code/CachedData",
+        Rule::Contents,
+    ),
+    dev("node_modules", "", Rule::Named("node_modules")),
+    dev("cargo_target", "", CARGO_TARGET),
+    dev("python_venv", "", PYTHON_VENV),
+    dev("pycache", "", Rule::Named("__pycache__")),
 ];
 
+/// Linux and other Unix systems. Caches below `~/.cache` (pip, yarn,
+/// JetBrains, Hugging Face, go-build) are part of the first suggestion.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const PLACES: &[Place] = &[
-    Place {
-        key: "caches",
-        path: ".cache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "npm_cache",
-        path: ".npm/_cacache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "gradle_cache",
-        path: ".gradle/caches",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "cargo_cache",
-        path: ".cargo/registry/cache",
-        rule: Rule::Contents,
-    },
-    Place {
-        key: "node_modules",
-        path: "",
-        rule: Rule::Named("node_modules"),
-    },
-    Place {
-        key: "old_downloads",
-        path: "Downloads",
-        rule: Rule::OldFiles(OLD_DOWNLOAD_DAYS),
-    },
-    Place {
-        key: "trash",
-        path: ".local/share/Trash",
-        rule: Rule::Info,
-    },
+    place("caches", ".cache", Rule::Contents),
+    place(
+        "old_downloads",
+        "Downloads",
+        Rule::OldFiles(OLD_DOWNLOAD_DAYS),
+    ),
+    place("trash", ".local/share/Trash", Rule::Info),
+    tool("docker", "/var/lib/docker", DOCKER_PRUNE),
+    tool("nix_store", "/nix/store", NIX_GC),
+    tool("homebrew", ".cache/Homebrew", "brew cleanup --prune=all"),
+    tool("pnpm_store", ".local/share/pnpm/store", "pnpm store prune"),
+    tool("uv_cache", ".cache/uv", "uv cache clean"),
+    tool("go_build", ".cache/go-build", "go clean -cache"),
+    tool("go_modules", "go/pkg/mod", "go clean -modcache"),
+    tool("rustup", ".rustup/toolchains", "rustup toolchain list"),
+    tool("ollama", ".ollama/models", "ollama list"),
+    tool(
+        "android_images",
+        "Android/Sdk/system-images",
+        "sdkmanager --list_installed",
+    ),
+    tool("android_avd", ".android/avd", "avdmanager list avd"),
+    dev("npm_cache", ".npm/_cacache", Rule::Contents),
+    dev("bun_cache", ".bun/install/cache", Rule::Contents),
+    dev("gradle_cache", ".gradle/caches", Rule::Contents),
+    dev("maven_repo", ".m2/repository", Rule::Contents),
+    dev("cargo_cache", ".cargo/registry/cache", Rule::Contents),
+    dev("lm_studio", ".lmstudio/models", Rule::Contents),
+    dev("vscode_cache", ".config/Code/CachedData", Rule::Contents),
+    dev("node_modules", "", Rule::Named("node_modules")),
+    dev("cargo_target", "", CARGO_TARGET),
+    dev("python_venv", "", PYTHON_VENV),
+    dev("pycache", "", Rule::Named("__pycache__")),
 ];
 
 #[derive(Serialize)]
@@ -198,8 +290,14 @@ pub struct Suggestion {
     pub ids: Vec<NodeId>,
     /// More items exist than were put in `ids`.
     pub truncated: bool,
-    /// Only information: nothing to collect (the Trash).
+    /// Only information: nothing to collect (the Trash, tool-managed space).
     pub info: bool,
+    /// The items are folders found anywhere in the scan (`node_modules`, ...).
+    pub folders: bool,
+    /// Command the user can run to free the space.
+    pub command: Option<&'static str>,
+    /// Belongs to developer tools.
+    pub dev: bool,
 }
 
 fn resolve(home: Option<&Path>, path: &str) -> Option<PathBuf> {
@@ -211,30 +309,91 @@ fn resolve(home: Option<&Path>, path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Folders below the root are not searched when they hold installed packages
+/// or version history: matches in there belong to something else.
+fn skipped(tree: &Tree, node: &Node) -> bool {
+    matches!(&*node.name, "node_modules" | ".git") || holds(tree, node, "pyvenv.cfg")
+}
+
+/// `node` has a direct child (not a folder) called `name`.
+fn holds(tree: &Tree, node: &Node, name: &str) -> bool {
+    node.children.iter().any(|&c| {
+        tree.get(c)
+            .is_some_and(|n| n.kind != Kind::Dir && &*n.name == name)
+    })
+}
+
+/// Outermost folders below the root for which `matches` is true, largest
+/// first. Matches are not searched further.
+fn outermost(tree: &Tree, matches: impl Fn(&Node) -> bool) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let Some(root) = tree.get(tree.root()) else {
+        return out;
+    };
+    let mut stack: Vec<NodeId> = root.children.clone();
+    while let Some(c) = stack.pop() {
+        let Some(n) = tree.get(c) else { continue };
+        if n.kind != Kind::Dir {
+            continue;
+        }
+        if matches(n) {
+            out.push(c);
+        } else if !skipped(tree, n) {
+            stack.extend_from_slice(&n.children);
+        }
+    }
+    out.sort_by_key(|&d| std::cmp::Reverse(tree.get(d).map_or(0, |n| n.size)));
+    out
+}
+
 /// Suggestions for the scan that is open, largest first.
 pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
-    let mut out = Vec::new();
+    let mut out: Vec<Suggestion> = Vec::new();
     for place in PLACES {
+        let base = |focus, path, size, count| Suggestion {
+            key: place.key,
+            focus,
+            path,
+            size,
+            count,
+            ids: Vec::new(),
+            truncated: false,
+            info: true,
+            folders: false,
+            command: place.command,
+            dev: place.dev,
+        };
         let suggestion = match place.rule {
-            Rule::Named(name) => {
-                let mut dirs = tree.dirs_named(tree.root(), name);
-                dirs.sort_by_key(|&d| std::cmp::Reverse(tree.get(d).map_or(0, |n| n.size)));
+            Rule::Named(_) | Rule::NextTo(..) | Rule::Holding(..) => {
+                let dirs = outermost(tree, |n| match place.rule {
+                    Rule::Named(name) => &*n.name == name,
+                    Rule::NextTo(name, sibling) => {
+                        &*n.name == name
+                            && tree.get(n.parent).is_some_and(|p| holds(tree, p, sibling))
+                    }
+                    Rule::Holding(names, file) => names.contains(&&*n.name) && holds(tree, n, file),
+                    _ => false,
+                });
                 let size = dirs
                     .iter()
                     .filter_map(|&d| tree.get(d))
                     .map(|n| n.size)
                     .sum();
                 Some(Suggestion {
-                    key: place.key,
-                    focus: None,
-                    path: None,
-                    size,
-                    count: dirs.len(),
-                    truncated: dirs.len() > MAX_ITEMS,
-                    ids: dirs.into_iter().take(MAX_ITEMS).collect(),
                     info: false,
+                    folders: true,
+                    truncated: dirs.len() > MAX_ITEMS,
+                    ids: dirs.iter().copied().take(MAX_ITEMS).collect(),
+                    ..base(None, None, size, dirs.len())
                 })
             }
+            Rule::Volume(name) => tree.get(tree.root()).and_then(|root| {
+                root.children
+                    .iter()
+                    .filter_map(|&c| tree.get(c))
+                    .find(|n| n.kind == Kind::Hidden && &*n.name == name)
+                    .map(|n| base(None, None, n.size, 1))
+            }),
             rule => {
                 let Some(path) = resolve(home, place.path) else {
                     continue;
@@ -243,26 +402,22 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                     continue;
                 };
                 let Some(node) = tree.get(id) else { continue };
-                if node.kind != Kind::Dir {
-                    continue;
-                }
+                let shown = Some(path.display().to_string());
                 match rule {
-                    Rule::Contents | Rule::Info => {
-                        let info = matches!(rule, Rule::Info);
+                    // A single file, such as Docker's disk image: show the
+                    // folder it is in.
+                    Rule::Info if node.kind != Kind::Dir => {
+                        base(Some(node.parent), shown, node.size, 1).into()
+                    }
+                    _ if node.kind != Kind::Dir => continue,
+                    Rule::Info => base(Some(id), shown, node.size, node.children.len()).into(),
+                    Rule::Contents => {
                         let kids: Vec<NodeId> = node.children.clone();
                         Some(Suggestion {
-                            key: place.key,
-                            focus: Some(id),
-                            path: Some(path.display().to_string()),
-                            size: node.size,
-                            count: kids.len(),
-                            truncated: !info && kids.len() > MAX_ITEMS,
-                            ids: if info {
-                                Vec::new()
-                            } else {
-                                kids.into_iter().take(MAX_ITEMS).collect()
-                            },
-                            info,
+                            info: false,
+                            truncated: kids.len() > MAX_ITEMS,
+                            ids: kids.iter().copied().take(MAX_ITEMS).collect(),
+                            ..base(Some(id), shown, node.size, kids.len())
                         })
                     }
                     Rule::OldFiles(days) => {
@@ -285,27 +440,34 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                         });
                         files.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
                         Some(Suggestion {
-                            key: place.key,
-                            focus: Some(id),
-                            path: Some(path.display().to_string()),
-                            size: files.iter().map(|&(s, _)| s).sum(),
-                            count: files.len(),
-                            truncated: files.len() > MAX_ITEMS,
-                            ids: files
-                                .into_iter()
-                                .take(MAX_ITEMS)
-                                .map(|(_, id)| id)
-                                .collect(),
                             info: false,
+                            truncated: files.len() > MAX_ITEMS,
+                            ids: files.iter().take(MAX_ITEMS).map(|&(_, id)| id).collect(),
+                            ..base(
+                                Some(id),
+                                shown,
+                                files.iter().map(|&(s, _)| s).sum(),
+                                files.len(),
+                            )
                         })
                     }
-                    Rule::Named(_) => unreachable!(),
+                    Rule::Named(_) | Rule::NextTo(..) | Rule::Holding(..) | Rule::Volume(_) => {
+                        unreachable!()
+                    }
                 }
             }
         };
-        if let Some(s) = suggestion.filter(|s| s.size >= MIN_SIZE && s.count > 0) {
-            out.push(s);
+        let Some(s) = suggestion.filter(|s| s.size >= MIN_SIZE && s.count > 0) else {
+            continue;
+        };
+        // The same tool can live in two places (LM Studio); keep the larger.
+        if let Some(prev) = out.iter_mut().find(|p| p.key == s.key) {
+            if s.size > prev.size {
+                *prev = s;
+            }
+            continue;
         }
+        out.push(s);
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.size));
     out
@@ -468,5 +630,133 @@ mod tests {
         let nm = found.iter().find(|s| s.key == "node_modules").unwrap();
         assert_eq!(nm.count, 1);
         assert!(nm.size >= 30_000_000);
+    }
+
+    fn write(root: &Path, rel: &str, bytes: usize) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![7u8; bytes]).unwrap();
+    }
+
+    fn scan(root: &Path) -> Tree {
+        scan_core::scan(root, &Default::default(), &scan_core::Progress::new()).unwrap()
+    }
+
+    const BIG: usize = 22_000_000;
+
+    #[test]
+    fn cargo_target_needs_a_cargo_toml_next_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "rust-app/Cargo.toml", 10);
+        write(root, "rust-app/target/debug/app", BIG);
+        // A crate inside the build output is not a second match.
+        write(root, "rust-app/target/package/x/Cargo.toml", 10);
+        write(root, "rust-app/target/package/x/target/y", 10);
+        // Maven and other tools also use `target`; without Cargo.toml it stays.
+        write(root, "java-app/pom.xml", 10);
+        write(root, "java-app/target/app.jar", BIG);
+        write(root, "notes/target/plan.txt", BIG);
+        let tree = scan(root);
+
+        let found = suggestions(&tree, Some(root));
+        let target = found.iter().find(|s| s.key == "cargo_target").unwrap();
+        assert_eq!(target.count, 1);
+        assert!(target.folders && target.dev && !target.info);
+        assert!(tree
+            .path_of(target.ids[0])
+            .ends_with(Path::new("rust-app").join("target")));
+    }
+
+    #[test]
+    fn python_venvs_hold_pyvenv_cfg_and_caches_inside_them_are_not_counted_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "api/.venv/pyvenv.cfg", 10);
+        write(
+            root,
+            "api/.venv/lib/site-packages/big/__pycache__/m.pyc",
+            BIG,
+        );
+        write(root, "tool/venv/pyvenv.cfg", 10);
+        write(root, "tool/venv/lib/blob", BIG);
+        // Called venv, but not a virtual environment (no pyvenv.cfg).
+        write(root, "docs/venv/photo.jpg", BIG);
+        // A virtual environment with a name of its own (pipx, ...) stays.
+        write(root, ".local/pipx/venvs/black/pyvenv.cfg", 10);
+        write(root, ".local/pipx/venvs/black/lib/blob", BIG);
+        write(root, "api/src/__pycache__/app.pyc", BIG);
+        let tree = scan(root);
+
+        let found = suggestions(&tree, Some(root));
+        let venv = found.iter().find(|s| s.key == "python_venv").unwrap();
+        assert_eq!(venv.count, 2);
+        let paths: Vec<PathBuf> = venv.ids.iter().map(|&id| tree.path_of(id)).collect();
+        for want in [
+            Path::new("api").join(".venv"),
+            Path::new("tool").join("venv"),
+        ] {
+            assert!(paths.iter().any(|p| p.ends_with(&want)), "{paths:?}");
+        }
+        let pyc = found.iter().find(|s| s.key == "pycache").unwrap();
+        assert_eq!(pyc.count, 1, "the one inside .venv is part of the venv");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tool_managed_space_comes_with_a_command_and_nothing_to_collect() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Docker's disk image is sparse: only the written part counts.
+        let raw = root.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw");
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        let mut f = std::fs::File::create(&raw).unwrap();
+        f.set_len(8_000_000_000).unwrap();
+        f.seek(SeekFrom::Start(1_000_000)).unwrap();
+        f.write_all(&vec![1u8; BIG]).unwrap();
+        drop(f);
+        write(
+            root,
+            "Library/Developer/Xcode/iOS DeviceSupport/18.2/Symbols",
+            BIG,
+        );
+        write(
+            root,
+            "Library/Developer/CoreSimulator/Devices/ABC/data",
+            BIG,
+        );
+        write(root, ".lmstudio/models/a/model.gguf", BIG);
+        write(
+            root,
+            ".cache/lm-studio/models/b/model.gguf",
+            BIG + 2_000_000,
+        );
+        let mut tree = scan(root);
+        tree.add_hidden_space(30_000_000_000, &[("Nix Store".into(), 9_000_000_000)]);
+
+        let found = suggestions(&tree, Some(root));
+        let get = |key: &str| found.iter().find(|s| s.key == key).unwrap();
+        let docker = get("docker");
+        assert_eq!(docker.command, Some("docker system prune"));
+        assert!(docker.info && docker.ids.is_empty() && docker.dev);
+        assert!(docker.size >= BIG as u64 && docker.size < 100_000_000);
+        assert_eq!(docker.count, 1);
+        let nix = get("nix_store");
+        assert_eq!(nix.size, 9_000_000_000);
+        assert_eq!(nix.command, Some("nix-collect-garbage -d"));
+        assert_eq!(
+            get("simulators").command,
+            Some("xcrun simctl delete unavailable")
+        );
+        let support = get("device_support");
+        assert!(support.command.is_none() && !support.info && support.ids.len() == 1);
+        // Two LM Studio folders: one suggestion, the larger one.
+        assert_eq!(found.iter().filter(|s| s.key == "lm_studio").count(), 1);
+        assert!(get("lm_studio")
+            .path
+            .as_ref()
+            .unwrap()
+            .contains("lm-studio"));
     }
 }

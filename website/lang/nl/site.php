@@ -52,7 +52,7 @@ return [
             'speed' => ['Snel. Echt snel.', 'Een parallelle scanner in Rust leest honderdduizenden bestanden per seconde, telt de ruimte die bestanden echt op schijf innemen en downloadt nooit bestanden die alleen in iCloud of andere cloudmappen staan.'],
             'changes' => ['Zie wat er veranderd is', 'Vergelijk met je vorige scan: wat er gegroeid, gekrompen of nieuw is, in de lijst en direct in de grafiek.'],
             'duplicates' => ['Vind dubbele bestanden', 'Bestanden met precies dezelfde inhoud, vergeleken op wat erin staat en niet op naam. Houd één kopie, verzamel de rest.'],
-            'cleanup' => ['Opruimsuggesties', 'Caches, buildbestanden, oude telefoonback-ups, oude downloads en de prullenmand, met hun grootte. Alleen suggesties: jij beslist.'],
+            'cleanup' => ['Opruimsuggesties', 'Caches, buildbestanden, oude telefoonback-ups, oude downloads en de prullenmand, met hun grootte. Voor ontwikkelaars ook Rust-targetmappen, virtuele Python-omgevingen, Docker, Nix en simulators, met de precieze opdracht voor ruimte die een tool zelf beheert. Alleen suggesties: jij beslist.'],
             'largest' => ['Vind de grote jongens', 'Mappen gesorteerd op grootte, de grootste bestanden onder de huidige map, kleuren per bestandstype en direct zoeken.'],
             'hidden' => ['Verborgen ruimte, uitgelegd', 'Ruimte die bij geen enkele map hoort, krijgt een eigen segment. Op een Mac staan de andere volumes op de schijf (Preboot, Recovery, VM en dergelijke) er met naam bij. Zo kloppen de getallen eindelijk.'],
             'saved' => ['Scans worden bewaard', 'Open je laatste scan meteen opnieuw. Een nieuwe scan leest alleen de mappen die veranderd zijn, en een onderbroken scan gaat verder waar hij gebleven was.'],
