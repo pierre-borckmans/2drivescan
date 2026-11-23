@@ -479,8 +479,15 @@ fn default_threads() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    // File system calls block a lot; oversubscribing helps on SSDs.
-    (cpus * 2).clamp(4, 32)
+    if cfg!(target_os = "macos") {
+        // Reading folders on APFS stops scaling at about 8 threads: beyond
+        // that the kernel spends its time on lock contention, and 32 threads
+        // took 1.5 to 1.7 times as long as 8 (see docs/benchmarks.md).
+        cpus.clamp(4, 8)
+    } else {
+        // File system calls block a lot; oversubscribing helps on SSDs.
+        (cpus * 2).clamp(4, 32)
+    }
 }
 
 fn now_ns() -> i64 {
