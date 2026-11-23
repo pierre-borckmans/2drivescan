@@ -638,7 +638,8 @@ function createChart() {
     onHover: onChartHover,
     onClick: (node) => {
       if (node.id < 0) return;
-      if (node.kind === 'dir' && node.has_children) zoomIn(node.id);
+      if (opensSpaceDialog(node)) openSpaceDialog();
+      else if (node.kind === 'dir' && node.has_children) zoomIn(node.id);
       else highlightRow(node.id, true);
     },
     onDblClick: (node) => {
@@ -784,19 +785,39 @@ function renderUsage() {
     const used = Math.max(0, v.total - v.available);
     // Hidden space gets its own hatched piece of the bar, as in the chart.
     const hidden = Math.min(used, state.result.stats.hidden || 0);
+    // macOS counts purgeable space as free; the bar shows it apart. The note
+    // takes the place of the total, which the tooltip still shows.
+    const purgeable = purgeableOf(v);
+    const tail = purgeable > 0 ? ` <span class="usage-purge">(${esc(t('usage_purgeable_short', { size: bytes(purgeable) }))})</span>` : ` · ${esc(bytes(v.total))}`;
     el.innerHTML = `
       <div class="usage-bar"><div class="usage-fill" style="width:${(used / v.total) * 100}%"><div class="usage-files"></div>${
         hidden > 0 ? `<div class="usage-hidden" style="width:${(hidden / used) * 100}%"></div>` : ''
-      }</div></div>
-      <div class="usage-text"><b>${esc(bytes(used))}</b> ${esc(t('used').toLowerCase())} · <b>${esc(bytes(v.available))}</b> ${esc(t('free').toLowerCase())} · ${esc(bytes(v.total))}</div>`;
+      }</div>${purgeable > 0 ? `<div class="usage-purgeable" style="width:${(purgeable / v.total) * 100}%"></div>` : ''}</div>
+      <div class="usage-text"><b>${esc(bytes(used))}</b> ${esc(t('used').toLowerCase())} · <b>${esc(bytes(v.available))}</b> ${esc(t('free').toLowerCase())}${tail}</div>`;
   } else {
     el.innerHTML = `<div class="usage-text">${icon('folder')} <b>${esc(bytes(state.result.stats.size))}</b> ${esc(t('total_on_disk'))}</div>`;
     el.querySelector('.icon').style.cssText = 'width:14px;height:14px;vertical-align:-2px;margin-right:4px';
   }
   el.onmouseenter = showUsageTooltip;
   el.onmouseleave = hideTooltip;
+  const details = hasSpaceDetails();
+  el.classList.toggle('clickable', details);
+  el.onclick = details ? openSpaceDialog : null;
   loadUsageParts();
+  loadSpaceDetails();
 }
+
+/** Purgeable bytes of the scanned volume (macOS), at most its free space. */
+function purgeableOf(v) {
+  const p = state.space?.result === state.result ? state.space.details?.purgeable : null;
+  return p > 0 ? Math.min(p, v.available) : 0;
+}
+
+/** Snapshots and purgeable space are shown for whole APFS volumes on macOS. */
+const hasSpaceDetails = () => isMac() && state.result?.volume?.file_system?.toLowerCase() === 'apfs';
+
+/** The leftover hidden space slice leads to the snapshots and purgeable space. */
+const opensSpaceDialog = (node) => node.kind === 'hidden' && isHiddenRest(node) && hasSpaceDetails();
 
 // Pieces of hidden space (other volumes on the disk), for the usage tooltip.
 async function loadUsageParts() {
@@ -811,6 +832,30 @@ async function loadUsageParts() {
   }
 }
 
+// Snapshots and purgeable space: read once per opened scan (diskutil takes a moment).
+async function loadSpaceDetails() {
+  const result = state.result;
+  if (!hasSpaceDetails() || state.space?.result === result) return;
+  state.space = { result, details: null };
+  try {
+    const details = await api.spaceDetails(result.volume.mount_point);
+    if (state.result !== result) return;
+    state.space = { result, details };
+    if (details.purgeable > 0) renderUsage();
+  } catch {
+    // Without details the bar and tooltip show what the scan knows.
+  }
+}
+
+/**
+ * Snapshots counted as hidden space: not the running system, and not purgeable
+ * (macOS counts purgeable snapshots as free space).
+ */
+function hiddenSnapshots() {
+  const list = state.space?.result === state.result ? state.space.details?.snapshots : null;
+  return (list || []).filter((s) => s.kind !== 'system' && !s.purgeable);
+}
+
 // Shows right away (a native title waits about a second), below the bar.
 function showUsageTooltip() {
   const v = state.result?.volume;
@@ -818,28 +863,157 @@ function showUsageTooltip() {
   if (!v || !el) return;
   const used = Math.max(0, v.total - v.available);
   const hidden = Math.min(used, state.result.stats.hidden || 0);
+  const purgeable = purgeableOf(v);
   const row = (swatch, label, size, sub = false) =>
-    `<div class="tt-row${sub ? ' tt-row-sub' : ''}"><span class="tt-swatch ${swatch}"></span><span class="tt-label">${esc(label)}</span><span class="tt-val">${esc(bytes(size))}</span><span class="tt-pct">${esc(percent(size, v.total))}</span></div>`;
+    `<div class="tt-row${sub ? ' tt-row-sub' : ''}"><span class="tt-swatch ${swatch}"></span><span class="tt-label">${esc(label)}</span><span class="tt-val">${esc(size == null ? '' : bytes(size))}</span><span class="tt-pct">${esc(size == null ? '' : percent(size, v.total))}</span></div>`;
   let rows = row('sw-files', t('usage_files'), used - hidden);
   if (hidden > 0) {
     rows += row('sw-hidden', t('hidden_space'), hidden);
     // Named volumes first, the leftover last.
     const parts = [...(state.usageParts || [])].sort((a, b) => isHiddenRest(a) - isHiddenRest(b));
     if (parts.length > 1) rows += parts.map((n) => row('sw-none', isHiddenRest(n) ? t('hidden_other') : displayName(n), n.size, true)).join('');
+    // macOS reports no snapshot sizes: a count, no number of bytes.
+    const snaps = hiddenSnapshots();
+    if (snaps.length) rows += row('sw-none', t('snapshots_n', { n: count(snaps.length) }), null, true);
   }
   rows += row('sw-free', t('free'), v.available);
+  if (purgeable > 0) rows += row('sw-purgeable', t('purgeable'), purgeable, true);
   const tip = $('#tooltip');
   tip.innerHTML = `
     <div class="tt-name">${esc(state.scanLabel || v.name)}</div>
     <div class="tt-size">${esc(bytes(used))} <span class="tt-unit">${esc(t('used').toLowerCase())}</span></div>
     <div class="tt-sub">${esc(t('usage_of', { total: bytes(v.total) }))}</div>
     <div class="tt-rows">${rows}</div>
-    ${hidden > 0 ? `<div class="tt-hint">${esc(t('usage_hint'))}</div>` : ''}`;
+    ${hidden > 0 ? `<div class="tt-hint">${esc(t('usage_hint'))}</div>` : ''}
+    ${hasSpaceDetails() ? `<div class="tt-hint">${icon('info')} ${esc(t('usage_click'))}</div>` : ''}`;
   tip.hidden = false;
   const box = el.getBoundingClientRect();
   const r = tip.getBoundingClientRect();
   tip.style.left = `${Math.max(8, Math.min(box.left, innerWidth - r.width - 8))}px`;
   tip.style.top = `${box.bottom + 8}px`;
+}
+
+// ------------------------------------------------------------------ snapshots and purgeable space
+
+const SOFTWARE_UPDATE_URL = 'x-apple.systempreferences:com.apple.Software-Update-Settings.extension';
+const TIME_MACHINE_URL = 'x-apple.systempreferences:com.apple.Time-Machine-Settings.extension';
+const SNAPSHOT_KINDS = ['time_machine', 'update', 'time_machine_backup', 'other', 'system'];
+
+/** "2026-11-23-101530" from a Time Machine snapshot name, as tmutil wants it. */
+const tmDate = (name) => name.match(/\d{4}-\d{2}-\d{2}-\d{6}/)?.[0] || null;
+
+/** Quotes a path for the shell when it needs it. */
+const shellPath = (p) => (/^[\w/.-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
+
+/**
+ * Explains snapshots and purgeable space, with the safe way to free each kind.
+ * The app itself never deletes a snapshot: that cannot be undone.
+ */
+async function openSpaceDialog() {
+  if (!hasSpaceDetails()) return;
+  hideTooltip();
+  const result = state.result;
+  const v = result.volume;
+  const root = $('#modal-root');
+  const render = (details) => {
+    if (state.result !== result) return;
+    const snaps = details?.snapshots;
+    const purgeable = details?.purgeable > 0 ? Math.min(details.purgeable, v.available) : 0;
+    let body = '';
+    if (!details) body = `<div class="space-loading">${esc(t('space_loading'))}</div>`;
+    else {
+      body += `
+        <section class="space-sec">
+          <div class="space-head"><span class="space-sw sw-purgeable"></span><b>${esc(t('purgeable'))}</b><span class="space-size">${esc(details.purgeable == null ? '–' : bytes(purgeable))}</span></div>
+          <p>${esc(t('purgeable_hint'))}</p>
+        </section>`;
+      if (snaps == null) body += `<section class="space-sec"><p>${esc(t('snapshots_unknown'))}</p></section>`;
+      else {
+        const extra = snaps.filter((s) => s.kind !== 'system').length;
+        const groups = SNAPSHOT_KINDS.map((k) => [k, snaps.filter((s) => s.kind === k)]).filter(([, list]) => list.length);
+        body += `
+          <section class="space-sec">
+            <div class="space-head"><span class="space-sw sw-hidden"></span><b>${esc(t('snapshots'))}</b><span class="space-size">${esc(count(extra))}</span></div>
+            <p>${esc(t(extra ? 'snapshots_hint' : 'snapshots_none'))}</p>
+            ${groups.map(([kind, list]) => snapshotGroup(kind, list, { mount: v.mount_point, amount: purgeable })).join('')}
+          </section>`;
+      }
+    }
+    root.innerHTML = `
+      <div class="modal-overlay">
+        <div class="modal space-modal" role="dialog" aria-modal="true" aria-labelledby="space-h">
+          <div class="space-top">
+            <div class="modal-icon space-icon">${icon('drive')}</div>
+            <div>
+              <h3 id="space-h">${esc(t('space_title'))}</h3>
+              <div class="space-sub">${esc(state.scanLabel || v.name)} · ${esc(t('space_sub', { free: bytes(v.available), total: bytes(v.total) }))}</div>
+            </div>
+          </div>
+          <div class="space-body">${body}</div>
+          <div class="space-foot">${icon('lock')}<span>${esc(t('snapshots_never_deleted'))}</span></div>
+          <div class="modal-actions"><button class="btn" id="space-close" type="button">${esc(t('close'))}</button></div>
+        </div>
+      </div>`;
+    const close = () => (root.innerHTML = '');
+    $('#space-close').addEventListener('click', close);
+    root.querySelector('.modal-overlay').addEventListener('click', (e) => e.target === e.currentTarget && close());
+    root.querySelectorAll('[data-copy]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        await copyText(b.dataset.copy);
+        toast(t('command_copied'));
+      }),
+    );
+    root.querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => api.openExternal(b.dataset.open).catch((e) => toast(errText(e), 'err'))));
+    $('#space-close').focus();
+  };
+  const cached = state.space?.result === result ? state.space.details : null;
+  render(cached);
+  if (cached) return;
+  let details;
+  try {
+    details = await api.spaceDetails(v.mount_point);
+  } catch {
+    details = { purgeable: null, snapshots: null };
+  }
+  if (state.result !== result) return;
+  state.space = { result, details };
+  if (root.querySelector('.space-modal')) render(details);
+  renderUsage();
+}
+
+function snapshotGroup(kind, list, { mount, amount }) {
+  const cmd = (text) =>
+    `<div class="space-cmd"><code title="${esc(text)}">${esc(text)}</code><button class="btn btn-sm" type="button" data-copy="${esc(text)}">${icon('copy')}${esc(t('copy_command'))}</button></div>`;
+  let action = '';
+  if (kind === 'time_machine') {
+    // Asks macOS to free about as much as the purgeable space (at least
+    // 10 GB), at the highest urgency. macOS still decides what goes.
+    const amountToFree = Math.round(Math.max(amount, 10e9));
+    action = `
+      ${cmd(`tmutil thinlocalsnapshots ${shellPath(mount)} ${amountToFree} 4`)}
+      <div class="space-actions"><button class="btn btn-sm ghost" type="button" data-open="${TIME_MACHINE_URL}">${icon('external')}${esc(t('open_time_machine'))}</button></div>`;
+  } else if (kind === 'update') {
+    action = `<div class="space-actions"><button class="btn btn-sm" type="button" data-open="${SOFTWARE_UPDATE_URL}">${icon('external')}${esc(t('open_software_update'))}</button></div>`;
+  }
+  const rows = list
+    .map((s) => {
+      const when = s.date ? new Date(s.date).toLocaleString(lang(), { dateStyle: 'medium', timeStyle: 'short' }) : null;
+      const del = kind === 'time_machine' && tmDate(s.name) ? `sudo tmutil deletelocalsnapshots ${tmDate(s.name)}` : null;
+      return `
+        <div class="snap-row">
+          <div class="snap-name" title="${esc(s.name)}">${esc(when || s.name)}</div>
+          ${s.purgeable ? `<span class="snap-tag">${esc(t('snapshot_purgeable'))}</span>` : ''}
+          ${del ? `<button class="snap-copy" type="button" data-copy="${esc(del)}" title="${esc(t('copy_delete_command'))}" aria-label="${esc(t('copy_delete_command'))}">${icon('copy')}</button>` : ''}
+        </div>`;
+    })
+    .join('');
+  return `
+    <div class="snap-group">
+      <div class="snap-kind"><b>${esc(t(`snap_${kind}`))}</b><span>${esc(count(list.length))}</span></div>
+      <p>${esc(t(`snap_${kind}_hint`))}</p>
+      <div class="snap-list">${rows}</div>
+      ${action}
+    </div>`;
 }
 
 function renderStatus() {
@@ -934,7 +1108,7 @@ function rowHtml(item, { total, sub = null, showPct = true, meta = null, pct = n
   const color = colorFor(item);
   const isDir = item.kind === 'dir';
   const glyphIcon = item.kind === 'group' ? 'layers' : item.kind === 'hidden' ? (isHiddenRest(item) ? 'lock' : 'drive') : isDir ? 'folder' : 'file';
-  const clickable = item.id >= 0 && item.kind !== 'hidden';
+  const clickable = item.id >= 0 && (item.kind !== 'hidden' || opensSpaceDialog(item));
   const share = pct ?? (total ? Math.min(1, item.size / total) : 0);
   const collected = state.collector.has(item.id) ? ' collected' : '';
   return `
@@ -1304,7 +1478,8 @@ function setupRowEvents(body) {
   body.addEventListener('click', (e) => {
     const item = rowItem(e.target);
     if (!item) return;
-    if (item.kind === 'dir') {
+    if (opensSpaceDialog(item)) openSpaceDialog();
+    else if (item.kind === 'dir') {
       clearSearch(false);
       navigate(item.id, 'in', item.id);
     } else highlightRow(item.id, false);
@@ -1327,7 +1502,14 @@ function showTooltip(node, e) {
   const tip = $('#tooltip');
   const focus = state.view.root;
   let hint = '';
-  if (node.kind === 'hidden') hint = `<div class="tt-hint">${esc(hiddenHint(node))}</div>`;
+  if (node.kind === 'hidden') {
+    hint = `<div class="tt-hint">${esc(hiddenHint(node))}</div>`;
+    if (opensSpaceDialog(node)) {
+      const snaps = hiddenSnapshots();
+      if (snaps.length) hint += `<div class="tt-hint">${esc(t('hidden_has_snapshots', { n: count(snaps.length) }))}</div>`;
+      hint += `<div class="tt-hint">${icon('info')} ${esc(t('hidden_click'))}</div>`;
+    }
+  }
   else if (node.locked) hint = `<div class="tt-hint">${icon('lock')} ${esc(t('locked_hint'))}</div>`;
   const sub = node.kind === 'group' ? t('smaller_items', { n: count(node.items) }) : node.kind === 'dir' ? itemsLabel(node.items) : '';
   const change =

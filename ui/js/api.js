@@ -46,6 +46,7 @@ export const api = {
   revealNode: (id) => invoke('reveal_node', { id }),
   openNode: (id) => invoke('open_node', { id }),
   openExternal: (url) => invoke('open_external', { url }),
+  spaceDetails: (path) => invoke('space_details', { path }),
   trashNodes: (ids) => invoke('trash_nodes', { ids }),
   checkUpdate: () => invoke('check_update'),
   installUpdate: () => invoke('install_update'),

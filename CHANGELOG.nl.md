@@ -8,6 +8,12 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
   VM, Update, of volumes die je zelf hebt toegevoegd, zoals een Nix-store) nu een eigen segment met naam en
   grootte, en een tooltip vertelt waar elk volume voor is. Alleen wat overblijft heet nog verborgen ruimte. Ook de
   gebruiksbalk bovenaan toont verborgen ruimte nu als gearceerd stuk; beweeg erover voor de uitsplitsing.
+- **Snapshots en vrij te maken ruimte.** Op een Mac toont de gebruiksbalk nu de ruimte die macOS eerst moet
+  vrijmaken (vrij te maken snapshots, caches, bestanden die ook in iCloud staan). Klik op de balk of op het segment
+  verborgen ruimte voor de lokale APFS-snapshots van de schijf, gegroepeerd als Time Machine, macOS-update of andere
+  apps, met wat je eraan kunt doen: een Terminal-opdracht om te kopiëren voor Time Machine, een knop naar
+  Software-update voor een update die nog klaarstaat. macOS meldt niet hoeveel ruimte één snapshot inneemt, dus
+  2DriveScan toont dat niet, en het verwijdert zelf nooit snapshots.
 - **Controle op volledige schijftoegang.** 2DriveScan controleert nu of het volledige schijftoegang heeft. Staat
   die aan, dan vraagt de statusbalk er niet meer om als er alleen systeemmappen van macOS (die geen enkele app kan
   lezen) ongelezen blijven, en Instellingen toont of de toegang aanstaat.

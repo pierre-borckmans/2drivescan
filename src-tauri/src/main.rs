@@ -3,6 +3,9 @@
 
 mod cleanup;
 mod protect;
+// Only macOS reads snapshots; elsewhere the module just returns nothing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod snapshots;
 mod volumes;
 
 use std::path::{Path, PathBuf};
@@ -1098,6 +1101,8 @@ fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
         "https://2drivescan.app",
         "https://github.com/joostiphone/2drivescan",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+        "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
+        "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension",
     ];
     if !ALLOWED.iter().any(|a| url.starts_with(a)) {
         return Err("URL not allowed".into());
@@ -1105,6 +1110,14 @@ fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+/// Snapshots and purgeable space of the volume mounted at `path` (macOS;
+/// empty elsewhere). Read-only: snapshots are never deleted by the app.
+#[tauri::command(async)]
+fn space_details(path: String) -> CmdResult<snapshots::SpaceDetails> {
+    let root = volumes::normalize(&path)?;
+    Ok(snapshots::details(&root))
 }
 
 fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
@@ -1232,6 +1245,7 @@ fn main() {
             reveal_node,
             open_node,
             open_external,
+            space_details,
             trash_nodes,
             check_update,
             install_update,

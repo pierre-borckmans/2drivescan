@@ -971,6 +971,15 @@ body:not([data-screen='result']) .crumbs {
   background: var(--panel-strong);
   overflow: hidden;
   flex: none;
+  display: flex;
+}
+
+.usage.clickable {
+  cursor: pointer;
+}
+
+.usage.clickable:hover {
+  background: var(--panel-strong);
 }
 
 .usage-fill {
@@ -978,6 +987,23 @@ body:not([data-screen='result']) .crumbs {
   height: 100%;
   border-radius: inherit;
   overflow: hidden;
+  flex: none;
+}
+
+.usage-fill:not(:last-child) {
+  border-radius: 6px 0 0 6px;
+}
+
+/* Free space macOS has to clear first (purgeable). */
+.usage-purgeable,
+.tooltip .sw-purgeable,
+.space-sw.sw-purgeable {
+  flex: none;
+  background: color-mix(in srgb, var(--accent-2) 45%, transparent);
+}
+
+.usage-purge {
+  color: var(--text-3);
 }
 
 .usage-files {
@@ -1827,6 +1853,199 @@ body:not([data-screen='result']) .crumbs {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+/* Snapshots and purgeable space */
+.space-modal {
+  width: min(560px, calc(100vw - 40px));
+}
+
+.space-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.space-top .modal-icon {
+  margin: 0;
+  flex: none;
+}
+
+.space-icon {
+  background: var(--accent-grad);
+  box-shadow: 0 10px 26px rgba(124, 92, 255, 0.35);
+}
+
+.space-top h3 {
+  margin: 0 0 2px;
+}
+
+.space-sub {
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.space-body {
+  overflow: auto;
+  min-height: 0;
+  margin: 0 -6px 12px;
+  padding: 0 6px;
+}
+
+.space-loading {
+  color: var(--text-3);
+  padding: 18px 0;
+}
+
+.space-sec + .space-sec {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+.space-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.space-size {
+  margin-left: auto;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.space-sw {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  flex: none;
+}
+
+.space-sw.sw-hidden {
+  background: repeating-linear-gradient(-45deg, rgb(84 89 118) 0 2px, rgb(122 128 160) 2px 4px);
+}
+
+.space-modal p {
+  font-size: 12.5px;
+  margin: 0 0 8px;
+}
+
+.snap-group {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 8px;
+}
+
+.snap-kind {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.snap-kind span {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.snap-group p {
+  color: var(--text-3);
+}
+
+.snap-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+.snap-row + .snap-row {
+  border-top: 1px solid var(--border);
+}
+
+.snap-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.snap-tag {
+  font-size: 11px;
+  color: var(--text-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 0 6px;
+}
+
+.snap-copy {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.snap-copy:hover {
+  background: var(--panel-strong);
+  color: var(--text);
+}
+
+.snap-copy .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.space-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.space-cmd code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--panel-strong);
+}
+
+.space-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.space-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+
+.space-foot .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
 
 .update-banner {

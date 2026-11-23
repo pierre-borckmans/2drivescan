@@ -9,6 +9,12 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   volumes you added yourself, such as a Nix store) now get their own slice with their name and size, and a tooltip
   says what each one is for. Only what is left over is still called hidden space. The usage bar at the top shows
   hidden space as a hatched piece too; hover it for the breakdown.
+- **Snapshots and purgeable space.** On a Mac, the usage bar now shows purgeable space: free space macOS first has to
+  clear (purgeable snapshots, caches, files also stored in iCloud). Click the bar or the hidden space slice to see
+  the local APFS snapshots of the disk, grouped as Time Machine, macOS update or other apps, with what to do about
+  each: a Terminal command to copy for Time Machine, a button to Software Update for a pending update. macOS does
+  not report how much space a single snapshot takes, so 2DriveScan shows none, and it never deletes snapshots
+  itself.
 - **Full Disk Access check.** 2DriveScan now checks whether it has Full Disk Access. With access on, the status bar
   no longer asks for it when only macOS system folders (readable by no app) are left unread, and Settings shows
   whether access is on.
