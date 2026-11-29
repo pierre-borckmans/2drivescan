@@ -13,13 +13,17 @@
 //! checked for identical results.
 //!
 //! Single runs, for A/B scripts (see `scripts/bench-ab.sh`):
-//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE] [--post] [--allocs]
+//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE] [--post] [--allocs] [--one-volume]
 //!
 //! `ms` is the scan alone; `load_ms` (reading the previous scan) and
 //! `drop_ms` (freeing it) are what the app adds around it before it reports
 //! the scan as done. `--post` also times what follows in the app: hidden
 //! space, the first view, saving, and loading the saved scan back.
 //! `--allocs` counts heap allocations during the scan (slower; separate run).
+//! `--one-volume` stays on the volume of `<path>` (Unix), as the app does.
+//! When the scan found APFS clones, the line also has `overlap` (clone bytes
+//! counted more than once; `~` when estimated) and `live_bytes` (the live
+//! byte count, which leaves shared bytes out).
 //!
 //! The ceiling, on macOS: the same parallel walk with nothing but
 //! `getattrlistbulk` calls (same attributes, same threads) and no tree:
@@ -44,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use scan_core::{scan, store, Progress, ScanOptions, Tree};
+use scan_core::{scan, store, CloneInfo, CloneMark, Progress, ScanOptions, Tree};
 use xxhash_rust::xxh3::xxh3_64;
 
 struct Args {
@@ -64,6 +68,7 @@ struct Args {
     min_attrs: bool,
     openat: bool,
     known_count: bool,
+    one_volume: bool,
 }
 
 fn parse() -> Args {
@@ -82,6 +87,7 @@ fn parse() -> Args {
         min_attrs: false,
         openat: false,
         known_count: false,
+        one_volume: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -102,6 +108,7 @@ fn parse() -> Args {
             "--min-attrs" => out.min_attrs = true,
             "--openat" => out.openat = true,
             "--known-count" => out.known_count = true,
+            "--one-volume" => out.one_volume = true,
             p => out.path = PathBuf::from(p),
         }
     }
@@ -180,9 +187,17 @@ fn main() {
 }
 
 fn options(args: &Args, previous: Option<Tree>) -> ScanOptions {
+    #[cfg(unix)]
+    let allowed_devices = args.one_volume.then(|| {
+        use std::os::unix::fs::MetadataExt;
+        vec![std::fs::metadata(&args.path).expect("path").dev()]
+    });
+    #[cfg(not(unix))]
+    let allowed_devices = None;
     ScanOptions {
         threads: args.threads,
         previous: previous.map(Arc::new),
+        allowed_devices,
         ..Default::default()
     }
 }
@@ -219,9 +234,22 @@ fn single(root: &Path, args: &Args) {
     if args.allocs {
         line += &format!(" allocs={}", ALLOCS.load(Ordering::Relaxed));
     }
-    if s.overlap > 0 {
+    if s.overlap > 0 || tree.shared(tree.root()) > 0 {
+        // What scanners before clone support counted: exact clones in one
+        // folder at their full size too.
+        let mut before = s.size;
+        tree.for_each_descendant(tree.root(), |id, n| {
+            if let Some(CloneInfo {
+                mark: CloneMark::Of(k),
+                ..
+            }) = tree.clone_info(id)
+            {
+                before += tree.get(k).map_or(0, |k| k.size.saturating_sub(n.size));
+            }
+        });
         line += &format!(
-            " overlap={}{} live_bytes={}",
+            " before_bytes={before} shared={} overlap={}{} live_bytes={}",
+            tree.shared(tree.root()),
             s.overlap,
             if s.overlap_estimated { "~" } else { "" },
             progress.bytes.load(Ordering::Relaxed)

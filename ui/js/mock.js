@@ -302,7 +302,8 @@ function computeClones(nodes, rootId) {
     if (c.shared > 0) up(n.parent, (a) => (a.shared += c.shared));
     if (c.of != null) continue;
     if (c.all) {
-      const g = exact.get(c.cid) || { sum: 0, max: 0, shared: 0, count: 0, len: c.len, lca: n.id };
+      const g = exact.get(c.cid) || { sum: 0, max: 0, shared: 0, count: 0, len: c.len, lca: n.id, name: n.name };
+      if (n.size > g.max) g.name = n.name;
       g.sum += n.size;
       g.max = Math.max(g.max, n.size);
       g.shared += c.shared;
@@ -310,7 +311,7 @@ function computeClones(nodes, rootId) {
       g.lca = common(g.lca, n.id);
       exact.set(c.cid, g);
     } else if (c.shared > 0) {
-      pool.push({ len: c.len, shared: c.shared, node: n.id, exact: false, contained: c.shared });
+      pool.push({ len: c.len, name: n.name, shared: c.shared, node: n.id, exact: false, contained: c.shared });
       sharedTotal += c.shared;
     }
   }
@@ -318,12 +319,23 @@ function computeClones(nodes, rootId) {
   for (const g of exact.values()) {
     sharedTotal += g.sum;
     if (g.count > 1) parts.push({ folder: g.lca, overlap: g.sum - g.max, contained: g.shared, estimated: false });
-    pool.push({ len: g.len, shared: g.max, node: g.lca, exact: true, contained: g.count > 1 ? 0 : g.shared });
+    pool.push({ len: g.len, name: g.name, shared: g.max, node: g.lca, exact: true, contained: g.count > 1 ? 0 : g.shared });
   }
-  const byLen = new Map();
-  for (const p of pool) byLen.set(p.len, [...(byLen.get(p.len) || []), p]);
-  for (const [len, group] of byLen) {
-    if (len < 1024 * 1024 || !group.some((p) => !p.exact)) continue;
+  // Changed clones grouped by length or by name (small files left out).
+  const big = pool.filter((p) => p.len >= 1024 * 1024);
+  const root = big.map((_, i) => i);
+  const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
+  const firstBy = new Map();
+  big.forEach((p, i) => {
+    for (const key of [`l${p.len}`, `n${p.name}`]) {
+      if (firstBy.has(key)) root[find(i)] = find(firstBy.get(key));
+      else firstBy.set(key, i);
+    }
+  });
+  const groups = new Map();
+  big.forEach((p, i) => groups.set(find(i), [...(groups.get(find(i)) || []), p]));
+  for (const group of groups.values()) {
+    if (!group.some((p) => !p.exact)) continue;
     const biggest = group.filter((p) => p.exact).sort((a, b) => b.shared - a.shared)[0];
     const members = group.filter((p) => !p.exact).concat(biggest ? [biggest] : []);
     const sum = members.reduce((s, p) => s + p.shared, 0);

@@ -8,6 +8,7 @@ use crate::store;
 use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
 const MB: u64 = 1024 * 1024;
+const GB: u64 = 1024 * MB;
 
 /// A tree made of files at the given paths ("a/b/c.img"), with folders made
 /// on the way; sizes add up and children are sorted like a scan's.
@@ -241,6 +242,42 @@ fn changed_clones_of_one_size_are_estimated() {
     assert_eq!(tree.overlap_below(id(&tree, "small")), 0);
     // The folder frees what it takes counted once.
     assert_eq!(tree.reclaimable(vm), 6 * 64 * MB - (sum - max));
+}
+
+#[test]
+fn grown_disk_images_are_grouped_by_name() {
+    // VM disk images cloned from one golden image grow after cloning, so
+    // their lengths differ; their name stays.
+    let tree = tree_of(&[
+        ("golden/image.asif", 15 * GB),
+        ("clones/a/image.asif", 13 * GB),
+        ("clones/b/image.asif", 11 * GB),
+        ("other/notes.img", 2 * GB),
+    ]);
+    let tree = with(
+        tree,
+        &[
+            (
+                "golden/image.asif",
+                info(14 * GB, CloneMark::None, 1, 15 * GB, false),
+            ),
+            (
+                "clones/a/image.asif",
+                info(12 * GB, CloneMark::None, 2, 14 * GB, false),
+            ),
+            (
+                "clones/b/image.asif",
+                info(9 * GB, CloneMark::None, 3, 12 * GB, false),
+            ),
+            // Shares with something outside the scan: no partner here.
+            (
+                "other/notes.img",
+                info(GB, CloneMark::None, 4, 2 * GB, false),
+            ),
+        ],
+    );
+    assert_eq!(tree.overlap(), ((12 + 9) * GB, true));
+    assert_eq!(tree.overlap_below(id(&tree, "clones")), 0);
 }
 
 #[test]

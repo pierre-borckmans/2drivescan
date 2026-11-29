@@ -380,6 +380,30 @@ struct ExactGroup {
     len: u64,
     /// The deepest folder holding all of them.
     lca: NodeId,
+    /// The largest of them.
+    file: NodeId,
+}
+
+/// Disjoint sets of pool entries.
+struct UnionFind(Vec<usize>);
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        UnionFind((0..n).collect())
+    }
+
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        self.0[a] = b;
+    }
 }
 
 /// A file (or one copy of exact clones) taking part in the estimate for
@@ -388,6 +412,8 @@ struct PoolEntry {
     len: u64,
     shared: u64,
     node: NodeId,
+    /// A file it stands for (for its name).
+    file: NodeId,
     /// Stands for a group of exact clones.
     exact: bool,
     /// Shared bytes that become contained in a folder when this entry joins
@@ -405,7 +431,7 @@ struct Part {
 }
 
 /// Changed clones smaller than this are not estimated: unrelated files of
-/// the same length are too common among small files.
+/// the same length or name are too common among small files.
 const ESTIMATE_FROM: u64 = 1024 * 1024;
 
 impl Tree {
@@ -464,7 +490,9 @@ impl Tree {
     /// Exact clones (all blocks shared, same clone id) are counted once
     /// wherever they are; those in one folder already are, by their folder.
     /// Changed clones get their own clone id and macOS does not say which
-    /// file they share with, so they are grouped by length: in a group the
+    /// file they share with, so they are grouped by length or by name (an
+    /// edited document keeps its length, a disk image that grew keeps its
+    /// name): in a group the
     /// shared space is at least the largest shared part, and the rest is
     /// taken as counted twice.
     pub fn overlap(&self) -> (u64, bool) {
@@ -504,8 +532,12 @@ impl Tree {
                     count: 0,
                     len: info.len,
                     lca: id,
+                    file: id,
                 });
                 g.sum += n.size;
+                if n.size > g.max {
+                    g.file = id;
+                }
                 g.max = g.max.max(n.size);
                 g.shared += info.shared;
                 g.count += 1;
@@ -515,6 +547,7 @@ impl Tree {
                     len: info.len,
                     shared: info.shared,
                     node: id,
+                    file: id,
                     exact: false,
                     contained: info.shared,
                 });
@@ -537,22 +570,39 @@ impl Tree {
                 len: g.len,
                 shared: g.max,
                 node: g.lca,
+                file: g.file,
                 exact: true,
                 contained: if g.count > 1 { 0 } else { g.shared },
             });
         }
-        // Changed clones, grouped by length; small files are left out, as
-        // unrelated files of the same length are common there.
-        pool.sort_unstable_by_key(|p| (p.len, p.exact));
-        let mut i = 0;
-        while i < pool.len() {
-            let len = pool[i].len;
-            let start = i;
-            while i < pool.len() && pool[i].len == len {
-                i += 1;
+        // Changed clones, grouped by length or by name: a clone that was
+        // changed keeps its length (an edited document) or its name (a disk
+        // image that grew). Small files are left out, as unrelated files of
+        // the same length or name are common there.
+        pool.retain(|p| p.len >= ESTIMATE_FROM);
+        let mut groups = UnionFind::new(pool.len());
+        let mut by_len: HashMap<u64, usize> = HashMap::new();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        for (i, p) in pool.iter().enumerate() {
+            if let Some(&j) = by_len.get(&p.len) {
+                groups.union(i, j);
+            } else {
+                by_len.insert(p.len, i);
             }
-            let group = &pool[start..i];
-            if len < ESTIMATE_FROM || !group.iter().any(|p| !p.exact) {
+            let name = &*self.nodes[p.file as usize].name;
+            if let Some(&j) = by_name.get(name) {
+                groups.union(i, j);
+            } else {
+                by_name.insert(name, i);
+            }
+        }
+        let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..pool.len() {
+            members.entry(groups.find(i)).or_default().push(i);
+        }
+        for group in members.into_values() {
+            let group: Vec<&PoolEntry> = group.iter().map(|&i| &pool[i]).collect();
+            if !group.iter().any(|p| !p.exact) {
                 continue;
             }
             // All changed clones plus the largest copy of exact clones.

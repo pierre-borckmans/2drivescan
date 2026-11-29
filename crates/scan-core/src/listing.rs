@@ -312,6 +312,14 @@ mod macos {
             options: u64,
         ) -> c_int;
         fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
+        fn getattrlistat(
+            fd: c_int,
+            path: *const std::os::raw::c_char,
+            attr_list: *mut c_void,
+            attr_buf: *mut c_void,
+            attr_buf_size: usize,
+            options: u64,
+        ) -> c_int;
     }
 
     pub(super) fn disable_materialization() {
@@ -323,6 +331,58 @@ mod macos {
                 IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
             );
         }
+    }
+
+    /// Private size still to be asked (see [`fill_private_sizes`]).
+    const PRIVATE_UNKNOWN: u64 = u64::MAX;
+    const FSOPT_NOFOLLOW: u64 = 0x0000_0001;
+
+    /// Asks the private size of clones that share only part of their blocks,
+    /// one `getattrlistat` each. When it cannot be read, the file counts as
+    /// sharing nothing.
+    fn fill_private_sizes(dirfd: c_int, out: &mut Listing) {
+        for e in &mut out.entries {
+            let Some(clone) = e.clone.as_mut() else {
+                continue;
+            };
+            if clone.private != PRIVATE_UNKNOWN {
+                continue;
+            }
+            clone.private = private_size_at(dirfd, &e.name).map_or(e.size, |p| p.min(e.size));
+        }
+    }
+
+    fn private_size_at(dirfd: c_int, name: &str) -> Option<u64> {
+        let name = std::ffi::CString::new(name).ok()?;
+        let mut attrs = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: ATTR_CMNEXT_PRIVATESIZE,
+        };
+        // Length, returned attributes, private size.
+        let mut buf = [0u8; 4 + 20 + 8];
+        // SAFETY: `attrs`, `name` and `buf` outlive the call; the kernel
+        // writes at most `buf.len()` bytes.
+        let rc = unsafe {
+            getattrlistat(
+                dirfd,
+                name.as_ptr(),
+                (&mut attrs as *mut AttrList).cast(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW,
+            )
+        };
+        let fork = u32_at(&buf, OFF_RETURNED + 16);
+        if rc != 0 || fork & ATTR_CMNEXT_PRIVATESIZE == 0 || (u32_at(&buf, 0) as usize) < buf.len()
+        {
+            return None;
+        }
+        Some(i64_at(&buf, HEADER_LEN).max(0) as u64)
     }
 
     pub(super) enum BulkError {
@@ -370,11 +430,11 @@ mod macos {
             volattr: 0,
             dirattr: 0,
             fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
-            // Clone information (APFS). Other file systems leave it out.
-            forkattr: ATTR_CMNEXT_PRIVATESIZE
-                | ATTR_CMNEXT_CLONEID
-                | ATTR_CMNEXT_EXT_FLAGS
-                | ATTR_CMNEXT_CLONE_REFCNT,
+            // Clone information (APFS); other file systems leave it out.
+            // The private size is not asked here: it makes the listing about
+            // 45% slower (docs/benchmarks.md), so it is asked per file below,
+            // only for the few files that need it.
+            forkattr: ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT,
         };
         let mut options = FSOPT_ATTR_CMN_EXTENDED;
         let mut out = Listing::default();
@@ -410,6 +470,7 @@ mod macos {
                     });
                 }
                 if count == 0 {
+                    fill_private_sizes(fd, &mut out);
                     return Ok(());
                 }
                 out.entries.reserve(count as usize);
@@ -513,11 +574,6 @@ mod macos {
             0
         };
         // Clone attributes, in bit order; each one may be missing.
-        let private = if fork & ATTR_CMNEXT_PRIVATESIZE != 0 {
-            Some(i64_at(e, c.take(8)?).max(0) as u64)
-        } else {
-            None
-        };
         let clone_id = if fork & ATTR_CMNEXT_CLONEID != 0 {
             u64_at(e, c.take(8)?)
         } else {
@@ -556,18 +612,17 @@ mod macos {
             },
         };
 
-        let clone = match private {
-            Some(private) if kind == EntryKind::File && ext_flags & EF_MAY_SHARE_BLOCKS != 0 => {
-                Some(CloneAttrs {
-                    private: private.min(size),
-                    id: clone_id,
-                    refcnt,
-                    len,
-                    all: ext_flags & EF_SHARES_ALL_BLOCKS != 0,
-                })
+        let clone = (kind == EntryKind::File && ext_flags & EF_MAY_SHARE_BLOCKS != 0).then(|| {
+            let all = ext_flags & EF_SHARES_ALL_BLOCKS != 0;
+            CloneAttrs {
+                // A file that shares all its blocks owns none of them.
+                private: if all { 0 } else { PRIVATE_UNKNOWN },
+                id: clone_id,
+                refcnt,
+                len,
+                all,
             }
-            _ => None,
-        };
+        });
 
         out.entries.push(RawEntry {
             name,
