@@ -159,6 +159,48 @@ the result), loading 379 ms, freeing the previous scan 90 ms.
    sized up front instead of growing. 10% fewer allocations and 100 MB less
    peak memory for the home folder; no change in time.
 
+## APFS clone information (0.6)
+
+Counting clones once needs, per file, its clone flags, clone id and clone
+reference count, and for clones that share only part of their blocks, the
+private size (`ATTR_CMNEXT_*`, asked with `FSOPT_ATTR_CMN_EXTENDED`).
+Measured on a synthetic tree of 215k files (`bench gen --files 200000` plus a
+folder with a 64 MB image, 4 exact clones of it, 50 changed clones and a
+`cp -c -R` copy of a 15k-file subtree), fresh scans, warm cache, 5 runs per
+variant, interleaved:
+
+| Attributes added to `getattrlistbulk` | Median |
+|---|---|
+| none | 509 ms |
+| clone id + flags + reference count | 529 ms (noise: 479-559 ms over the runs) |
+| private size alone | 751 ms |
+| all four | 708 ms |
+
+The private size makes the listing about 45% slower, so it is not asked in
+bulk. A file that shares all its blocks has no private bytes; only files
+that share part of their blocks (rare: changed clones) get one extra
+`getattrlistat` call each. Before/after with `bench-ab.sh`, 9 rounds:
+
+| | Before (`e2e`) | After | Change |
+|---|---|---|---|
+| Fresh scan | 462 ms (448-566) | 477 ms (463-515) | +3% |
+| Rescan | 29 ms (27-30) | 28 ms (25-32) | none |
+| Peak memory, fresh scan | 55 MB | 60 MB | +5 MB |
+
+The trees differ by design (exact clones in one folder count once), so the
+fingerprints differ.
+
+On a real data volume (741 GB used, 6.8M files, scanned with `--one-volume`
+and without Full Disk Access): the scanner used to count 965.5 GB. Exact
+clones in the same folder took 1.1 GB off; 386.9 GB of the rest is shared
+with clones. Of the overlap, 108.7 GB is exact clones in different folders
+(630k clone groups, mostly worktrees). Most of the remainder was VM disk
+images cloned from a golden image that grew afterwards: 221 changed clones
+sharing 257.8 GB over 95 different lengths. Grouping changed clones only by
+length found 19 GB of overlap; grouping by length or name finds 210 GB. The
+total counted once is about 645 GB, between the private bytes alone
+(577.5 GB, a hard lower bound) and the volume's used space.
+
 ## Tried and dropped
 
 | Idea | Result |

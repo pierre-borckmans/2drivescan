@@ -4,6 +4,15 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **APFS-klonen tellen één keer.** Op een Mac deelt een kopie gemaakt met `cp -c` of Dupliceer in de Finder haar
+  blokken met het origineel, dus vijf klonen van een schijfkopie van 12 GB nemen 12 GB in, geen 60. 2DriveScan
+  telde ze toch allemaal op. Exacte klonen in één map tellen nu één keer (die met de kleinste naam houdt de
+  grootte, de andere tonen "Kloon van ..."). Klonen verspreid over meerdere mappen, en klonen die daarna zijn
+  aangepast, gaan af van het scantotaal, het midden van de grafiek en de verborgen ruimte: exacte klonen via hun
+  APFS-kloon-id, aangepaste klonen geschat op bestandslengte of naam, gemarkeerd met ~. De tooltip van de gebruiksbalk toont
+  hoeveel er meer dan eens geteld was. Tooltips, lijstregels, de verzamelbak en de bevestiging voor de prullenmand
+  vertellen hoeveel er gedeeld wordt en hoeveel het verplaatsen echt vrijmaakt. Dubbele bestanden toont geen klonen
+  meer die al hun ruimte delen, en de CSV-export heeft achteraan een nieuwe kolom "Frees (bytes)".
 - **Veel snellere herscans op macOS.** macOS houdt bij welke mappen veranderen (FSEvents). Een herscan vraagt
   nu wat er sinds de vorige scan veranderd is, leest alleen die mappen en neemt de rest over zonder de schijf aan
   te raken. De statusbalk meldt dat ("120 gewijzigde mappen bijgewerkt in 0,4 s"). Is dat logboek niet
