@@ -78,7 +78,8 @@ impl DupProgress {
 pub struct DupGroup {
     /// Length of each file in bytes.
     pub len: u64,
-    /// Space one copy takes on disk.
+    /// Space one copy takes on disk, without blocks it shares with APFS
+    /// clones (removing a copy does not free those).
     pub size: u64,
     /// The copies, shortest path first.
     pub ids: Vec<NodeId>,
@@ -111,7 +112,9 @@ pub fn find_duplicates(
     compare_files(duplicate_candidates(tree, root, min_size), progress)
 }
 
-/// Files below `root` worth comparing: (id, path, size on disk). Only this
+/// Files below `root` worth comparing: (id, path, size on disk without
+/// blocks shared with APFS clones). Files that share all their blocks with
+/// clones waste no space and are left out. Only this
 /// step needs the tree, so callers can release it during the slow part.
 pub fn duplicate_candidates(
     tree: &Tree,
@@ -122,7 +125,10 @@ pub fn duplicate_candidates(
     if tree.get(root).is_some() {
         tree.for_each_descendant(root, |id, n| {
             if n.kind == Kind::File && n.size >= min_size.max(1) {
-                files.push((id, n.size));
+                let size = tree.reclaimable(id);
+                if size > 0 {
+                    files.push((id, size));
+                }
             }
         });
     }

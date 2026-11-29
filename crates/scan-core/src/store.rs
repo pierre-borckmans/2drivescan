@@ -21,6 +21,14 @@
 //! system's change history stood when the scan started (flag
 //! `HEADER_HISTORY`): the event id and the volume UUIDs. Readers that do not
 //! know it ignore those trailing bytes, so the version number stays 2.
+//!
+//! Since 2DriveScan 0.6 the LZ4 frame may also end with the clone
+//! information of files (APFS, flag `HEADER_CLONES`), after the last node
+//! record: a count, then per file its record number (as the difference with
+//! the previous one), shared bytes, clone id, logical length, and its mark
+//! (low bits: 0 none, 1 exact clone of the record number that follows, 2
+//! original of the number of clones that follows; bit 0x80: all blocks
+//! shared). Older readers stop after the last record and never see it.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -30,7 +38,7 @@ use serde::Serialize;
 
 use crate::category::{Category, CATEGORY_COUNT};
 use crate::history::HistoryMark;
-use crate::tree::{dominant, Kind, Node, NodeId, Tree, NO_PARENT};
+use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
 const MAGIC: &[u8; 6] = b"2DSCAN";
 const VERSION: u16 = 2;
@@ -38,6 +46,8 @@ const OLDEST_VERSION: u16 = 1;
 
 const HEADER_FILE_DATES: u8 = 1;
 const HEADER_HISTORY: u8 = 2;
+const HEADER_CLONES: u8 = 4;
+const CLONE_ALL: u8 = 0x80;
 
 const FLAG_UNREADABLE: u8 = 1;
 const FLAG_COMPLETE: u8 = 2;
@@ -65,6 +75,9 @@ pub struct SavedScan {
     /// Where the change history stood when the scan started.
     #[serde(skip)]
     pub history: Option<HistoryMark>,
+    /// The file ends with clone information.
+    #[serde(skip)]
+    pub clones: bool,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -174,6 +187,9 @@ fn encode_header(s: &SavedScan, version: u16) -> io::Result<Vec<u8>> {
     if s.history.is_some() {
         flags |= HEADER_HISTORY;
     }
+    if s.clones {
+        flags |= HEADER_CLONES;
+    }
     h.push(flags);
     write_varint(&mut h, s.excluded.len() as u64)?;
     for e in &s.excluded {
@@ -214,11 +230,13 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
         file_dates: false,
         excluded: Vec::new(),
         history: None,
+        clones: false,
     };
     // Version 2 additions (absent in version 1 headers).
     if !r.is_empty() {
         r.read_exact(&mut flag)?;
         summary.file_dates = flag[0] & HEADER_FILE_DATES != 0;
+        summary.clones = flag[0] & HEADER_CLONES != 0;
         let count = read_varint(&mut r)?;
         if count > 10_000 {
             return Err(bad("too many excluded folders"));
@@ -285,6 +303,7 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
             .map(|p| p.display().to_string())
             .collect(),
         history: tree.history().cloned().filter(|_| version >= 2),
+        clones: version >= 2 && !tree.clone_entries().is_empty(),
     };
 
     if let Some(dir) = path.parent() {
@@ -301,8 +320,16 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
         out.write_all(&tree.scanned_at().to_le_bytes())?;
 
         let mut body = lz4_flex::frame::FrameEncoder::new(out);
+        let clones = tree.clone_entries();
+        // Record numbers of the files with clone information.
+        let mut record_of: IdMap<u32> = IdMap::default();
+        let mut record = 0u32;
         let mut stack = vec![tree.root()];
         while let Some(id) = stack.pop() {
+            if summary.clones && clones.contains_key(&id) {
+                record_of.insert(id, record);
+            }
+            record += 1;
             let n = tree.raw(id);
             let children: Vec<NodeId> = stored_children(tree, id).collect();
             let mut flags = 0u8;
@@ -328,12 +355,100 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
             // Pre-order: push in reverse so the largest child is written first.
             stack.extend(children.into_iter().rev());
         }
+        if summary.clones {
+            write_clones(&mut body, clones, &record_of)?;
+        }
         let mut out = body.finish().map_err(io::Error::other)?;
         out.flush()?;
         out.get_ref().sync_all()?;
     }
     fs::rename(&tmp, path)?;
     Ok(summary)
+}
+
+fn write_clones(
+    w: &mut impl Write,
+    clones: &IdMap<CloneInfo>,
+    record_of: &IdMap<u32>,
+) -> io::Result<()> {
+    let mut entries: Vec<(u32, CloneInfo)> = record_of
+        .iter()
+        .filter_map(|(id, &r)| Some((r, *clones.get(id)?)))
+        .collect();
+    entries.sort_unstable_by_key(|&(r, _)| r);
+    write_varint(w, entries.len() as u64)?;
+    let mut last = 0u32;
+    for (r, info) in entries {
+        write_varint(w, (r - last) as u64)?;
+        last = r;
+        write_varint(w, info.shared)?;
+        write_varint(w, info.id)?;
+        write_varint(w, info.len)?;
+        let all = if info.all { CLONE_ALL } else { 0 };
+        match info.mark {
+            CloneMark::Of(k) => match record_of.get(&k) {
+                Some(&kr) => {
+                    w.write_all(&[1 | all])?;
+                    write_varint(w, kr as u64)?;
+                }
+                None => w.write_all(&[all])?,
+            },
+            CloneMark::Copies(n) => {
+                w.write_all(&[2 | all])?;
+                write_varint(w, n as u64)?;
+            }
+            CloneMark::None => w.write_all(&[all])?,
+        }
+    }
+    Ok(())
+}
+
+/// Reads the clone information written by [`write_clones`]. Entries that do
+/// not fit the tree are skipped.
+fn read_clones(r: &mut impl Read, nodes: &[Node]) -> io::Result<IdMap<CloneInfo>> {
+    let count = read_varint(r)?;
+    if count > nodes.len() as u64 {
+        return Err(bad("too many clone records"));
+    }
+    let mut out = IdMap::default();
+    out.reserve(count as usize);
+    let mut record = 0u64;
+    let fits = |r: u64| (r as usize) < nodes.len() && nodes[r as usize].kind != Kind::Dir;
+    for _ in 0..count {
+        record += read_varint(r)?;
+        let shared = read_varint(r)?;
+        let id = read_varint(r)?;
+        let len = read_varint(r)?;
+        let mut kind = [0u8; 1];
+        r.read_exact(&mut kind)?;
+        let all = kind[0] & CLONE_ALL != 0;
+        let mark = match kind[0] & !CLONE_ALL {
+            0 => CloneMark::None,
+            1 => {
+                let k = read_varint(r)?;
+                if !fits(k) {
+                    continue;
+                }
+                CloneMark::Of(k as NodeId)
+            }
+            2 => CloneMark::Copies(read_varint(r)?.min(u32::MAX as u64) as u32),
+            _ => return Err(bad("unknown clone mark")),
+        };
+        if fits(record) {
+            let shared = shared.min(nodes[record as usize].size);
+            out.insert(
+                record as NodeId,
+                CloneInfo {
+                    shared,
+                    mark,
+                    id,
+                    len,
+                    all,
+                },
+            );
+        }
+    }
+    Ok(out)
 }
 
 fn open_checked(path: &Path) -> io::Result<(BufReader<File>, SavedScan, u16)> {
@@ -482,6 +597,11 @@ pub fn load(path: &Path) -> io::Result<Tree> {
     if nodes.is_empty() || nodes[0].kind != Kind::Dir {
         return Err(bad("empty scan file"));
     }
+    let clones = if summary.clones {
+        read_clones(&mut body, &nodes)?
+    } else {
+        IdMap::default()
+    };
 
     // Totals bottom-up: in pre-order every node comes after its parent.
     for i in (1..nodes.len()).rev() {
@@ -517,7 +637,8 @@ pub fn load(path: &Path) -> io::Result<Tree> {
         summary.complete,
     )
     .with_meta(summary.file_dates, excluded)
-    .with_history(summary.history))
+    .with_history(summary.history)
+    .with_clones(clones))
 }
 
 #[cfg(test)]

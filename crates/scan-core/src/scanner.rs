@@ -32,8 +32,8 @@ use serde::Serialize;
 
 use crate::category::{categorize, Category, CATEGORY_COUNT};
 use crate::history::{self, ChangeState, Changes, HistoryMark};
-use crate::listing::{self, EntryKind, ListError, RawEntry};
-use crate::tree::{dominant, Kind, Node, NodeId, Tree, NO_PARENT};
+use crate::listing::{self, CloneAttrs, EntryKind, ListError, RawEntry};
+use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
 /// Files at least this big are re-measured even inside unchanged folders:
 /// databases, disk images and logs grow without touching their folder.
@@ -164,6 +164,9 @@ struct DirTmp {
     dirs: Vec<DirTmp>,
     /// Nodes in this subtree, the folder itself included.
     nodes: usize,
+    /// Clone information of files, by index in `files`. [`CloneMark::Of`]
+    /// holds an index in `files` too until the tree is flattened.
+    clones: Vec<(u32, CloneInfo)>,
 }
 
 impl DirTmp {
@@ -179,7 +182,103 @@ impl DirTmp {
             files: Vec::new(),
             dirs: Vec::new(),
             nodes: 1,
+            clones: Vec::new(),
         }
+    }
+
+    /// Shared bytes of this folder's own files. The live byte count leaves
+    /// them out, so it never runs ahead of what the files take on disk.
+    fn shared_bytes(&self) -> u64 {
+        self.clones.iter().map(|(_, c)| c.shared).sum()
+    }
+
+    /// Makes a file smaller (an exact clone counted with its private size).
+    /// Returns by how much.
+    fn shrink_file(&mut self, index: usize, size: u64) -> u64 {
+        let f = &mut self.files[index];
+        let delta = f.size.saturating_sub(size);
+        f.size -= delta;
+        self.size -= delta;
+        self.cats[f.category.index()] -= delta;
+        delta
+    }
+
+    /// Turns what the listing said about clones into clone information.
+    /// Exact clones of each other in this folder (same clone id, all blocks
+    /// shared) are counted once: the one with the smallest name keeps its
+    /// size, the others only count their private bytes. Returns how many
+    /// bytes that took off the folder.
+    fn mark_clones(&mut self, found: Vec<(u32, CloneAttrs)>) -> u64 {
+        let mut groups: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (pos, (_, c)) in found.iter().enumerate() {
+            if c.all {
+                groups.entry(c.id).or_default().push(pos);
+            }
+        }
+        let mut grouped = vec![false; found.len()];
+        let mut removed = 0;
+        for mut group in groups.into_values().filter(|g| g.len() > 1) {
+            group.sort_by(|&a, &b| {
+                self.files[found[a].0 as usize]
+                    .name
+                    .cmp(&self.files[found[b].0 as usize].name)
+            });
+            let (keeper, attrs) = found[group[0]];
+            // Blocks shared with clones in other folders stay shared.
+            let elsewhere = attrs.refcnt == 0 || attrs.refcnt as usize > group.len();
+            let shared = if elsewhere {
+                self.files[keeper as usize]
+                    .size
+                    .saturating_sub(attrs.private)
+            } else {
+                0
+            };
+            self.clones.push((
+                keeper,
+                CloneInfo {
+                    shared,
+                    mark: CloneMark::Copies(group.len() as u32 - 1),
+                    id: attrs.id,
+                    len: attrs.len,
+                    all: true,
+                },
+            ));
+            for &pos in &group {
+                grouped[pos] = true;
+            }
+            for &pos in &group[1..] {
+                let (index, attrs) = found[pos];
+                removed += self.shrink_file(index as usize, attrs.private);
+                self.clones.push((
+                    index,
+                    CloneInfo {
+                        shared: 0,
+                        mark: CloneMark::Of(keeper),
+                        id: attrs.id,
+                        len: attrs.len,
+                        all: true,
+                    },
+                ));
+            }
+        }
+        for (pos, &(index, attrs)) in found.iter().enumerate() {
+            let shared = self.files[index as usize]
+                .size
+                .saturating_sub(attrs.private);
+            if !grouped[pos] && shared > 0 {
+                self.clones.push((
+                    index,
+                    CloneInfo {
+                        shared,
+                        mark: CloneMark::None,
+                        id: attrs.id,
+                        len: attrs.len,
+                        all: attrs.all,
+                    },
+                ));
+            }
+        }
+        removed
     }
 
     fn add_file(&mut self, file: FileTmp) {
@@ -336,6 +435,7 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     let mut subdirs = Vec::with_capacity(dirs);
     dir.files.reserve_exact(listing.entries.len() - dirs);
     let (mut bytes, mut count) = (0u64, 0u64);
+    let mut found: Vec<(u32, CloneAttrs)> = Vec::new();
     for e in listing.entries {
         if e.kind == EntryKind::Dir {
             let path = job.path.join(&*e.name);
@@ -363,6 +463,9 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
         } else {
             Category::Other
         };
+        if let (Some(c), true) = (e.clone, size > 0) {
+            found.push((dir.files.len() as u32, c));
+        }
         bytes += size;
         count += 1;
         dir.add_file(FileTmp {
@@ -372,6 +475,10 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
             category,
             mtime: e.mtime,
         });
+    }
+    if !found.is_empty() {
+        bytes -= dir.mark_clones(found);
+        bytes -= dir.shared_bytes();
     }
     ctx.progress.files.fetch_add(count, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -384,6 +491,7 @@ fn reuse_dir(job: &Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> Option<Di
     let node = tree.raw(id);
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
+    let mut carried = Vec::new();
     for &c in &node.children {
         let child = tree.raw(c);
         if child.removed || child.kind == Kind::Hidden {
@@ -408,9 +516,21 @@ fn reuse_dir(job: &Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> Option<Di
             });
         } else {
             let (mut size, mut mtime) = (child.size, child.mtime);
-            if size >= REMEASURE_FROM {
+            let clone = tree.clone_info(c);
+            // An exact clone (or its original) counts the shared blocks only
+            // once; when either was changed, read the folder again.
+            let marked = clone.is_some_and(|i| i.mark != CloneMark::None);
+            if size >= REMEASURE_FROM || marked {
                 let now = listing::stat(&path).ok()?;
-                (size, mtime) = (now.size, now.mtime);
+                if clone.is_some() && now.mtime != mtime {
+                    return None;
+                }
+                if !marked {
+                    (size, mtime) = (now.size, now.mtime);
+                }
+            }
+            if clone.is_some() {
+                carried.push((files.len() as u32, c));
             }
             files.push(FileTmp {
                 name: child.name.clone(),
@@ -422,14 +542,20 @@ fn reuse_dir(job: &Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> Option<Di
         }
     }
 
+    let (clones, complete) = carry_clones(tree, &carried, &files);
+    if !complete {
+        return None;
+    }
     ctx.progress.reused.fetch_add(1, Ordering::Relaxed);
     let mut dir = DirTmp::new(job.name.clone(), job.size, job.mtime);
+    dir.clones = clones;
     let (mut bytes, mut count) = (0u64, 0u64);
     for f in files {
         bytes += f.size;
         count += 1;
         dir.add_file(f);
     }
+    bytes = bytes.saturating_sub(dir.shared_bytes());
     ctx.progress.files.fetch_add(count, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
     Some(finish(dir, subdirs, ctx))
@@ -500,14 +626,26 @@ fn own_size(tree: &Tree, id: NodeId) -> u64 {
 
 /// A file of the previous scan. Large files are measured again: their size
 /// can change without any change being recorded for their folder (writes
-/// through memory mappings).
-fn copied_file(tree: &Tree, id: NodeId, path: impl FnOnce() -> PathBuf) -> FileTmp {
+/// through memory mappings). Its clone information is carried over (added
+/// to `carried`) unless the file changed.
+fn copied_file(
+    tree: &Tree,
+    id: NodeId,
+    path: impl FnOnce() -> PathBuf,
+    index: usize,
+    carried: &mut Vec<(u32, NodeId)>,
+) -> FileTmp {
     let n = tree.raw(id);
     let (mut size, mut mtime) = (n.size, n.mtime);
+    let mut changed = false;
     if n.kind == Kind::File && size >= REMEASURE_FROM {
         if let Ok(now) = listing::stat(&path()) {
+            changed = now.mtime != mtime;
             (size, mtime) = (now.size, now.mtime);
         }
+    }
+    if !changed && tree.clone_info(id).is_some() {
+        carried.push((index as u32, id));
     }
     FileTmp {
         name: n.name.clone(),
@@ -516,6 +654,41 @@ fn copied_file(tree: &Tree, id: NodeId, path: impl FnOnce() -> PathBuf) -> FileT
         category: n.category,
         mtime,
     }
+}
+
+/// Clone information of files taken over from the previous scan, by their
+/// index in `files`. `carried` pairs that index with the file's id in the
+/// previous scan. The flag is false when an exact clone's original was not
+/// taken over (that clone is then left without clone information).
+fn carry_clones(
+    tree: &Tree,
+    carried: &[(u32, NodeId)],
+    files: &[FileTmp],
+) -> (Vec<(u32, CloneInfo)>, bool) {
+    if carried.is_empty() {
+        return (Vec::new(), true);
+    }
+    let index_of: HashMap<NodeId, u32> = carried.iter().map(|&(i, c)| (c, i)).collect();
+    let mut complete = true;
+    let mut out = Vec::with_capacity(carried.len());
+    for &(index, c) in carried {
+        let Some(mut info) = tree.clone_info(c) else {
+            continue;
+        };
+        match info.mark {
+            CloneMark::Of(keeper) => match index_of.get(&keeper) {
+                Some(&k) => info.mark = CloneMark::Of(k),
+                None => {
+                    complete = false;
+                    continue;
+                }
+            },
+            CloneMark::Copies(_) | CloneMark::None => {}
+        }
+        info.shared = info.shared.min(files[index as usize].size);
+        out.push((index, info));
+    }
+    (out, complete)
 }
 
 /// Live entries of a folder in the previous scan.
@@ -534,6 +707,7 @@ fn add_copied(dir: &mut DirTmp, files: Vec<FileTmp>, ctx: &Ctx<'_>) {
         count += 1;
         dir.add_file(f);
     }
+    bytes = bytes.saturating_sub(dir.shared_bytes());
     ctx.progress.reused.fetch_add(1, Ordering::Relaxed);
     ctx.progress.files.fetch_add(count, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -544,6 +718,7 @@ fn add_copied(dir: &mut DirTmp, files: Vec<FileTmp>, ctx: &Ctx<'_>) {
 fn spine_dir(job: Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> DirTmp {
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
+    let mut carried = Vec::new();
     for c in live_children(tree, id) {
         let child = tree.raw(c);
         if child.kind == Kind::Dir {
@@ -555,10 +730,18 @@ fn spine_dir(job: Pending, tree: &Tree, id: NodeId, ctx: &Ctx<'_>) -> DirTmp {
                 previous: Some(c),
             });
         } else {
-            files.push(copied_file(tree, c, || job.path.join(&*child.name)));
+            let index = files.len();
+            files.push(copied_file(
+                tree,
+                c,
+                || job.path.join(&*child.name),
+                index,
+                &mut carried,
+            ));
         }
     }
     let mut dir = DirTmp::new(job.name, job.size, job.mtime);
+    dir.clones = carry_clones(tree, &carried, &files).0;
     add_copied(&mut dir, files, ctx);
     finish(dir, subdirs, ctx)
 }
@@ -573,13 +756,22 @@ fn copy_dir(tree: &Tree, id: NodeId, name: Box<str>, ctx: &Ctx<'_>) -> DirTmp {
     }
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
+    let mut carried = Vec::new();
     for c in live_children(tree, id) {
         if tree.raw(c).kind == Kind::Dir {
             subdirs.push(c);
         } else {
-            files.push(copied_file(tree, c, || tree.path_of(c)));
+            let index = files.len();
+            files.push(copied_file(
+                tree,
+                c,
+                || tree.path_of(c),
+                index,
+                &mut carried,
+            ));
         }
     }
+    dir.clones = carry_clones(tree, &carried, &files).0;
     add_copied(&mut dir, files, ctx);
     ctx.progress
         .dirs
@@ -618,10 +810,12 @@ fn flatten(
 ) -> Tree {
     let total = root.nodes;
     let mut nodes: Vec<Node> = Vec::with_capacity(total);
-    fill(root, 0, NO_PARENT, &mut nodes.spare_capacity_mut()[..total]);
+    let clones = fill(root, 0, NO_PARENT, &mut nodes.spare_capacity_mut()[..total]);
     // SAFETY: `fill` initialized exactly the first `total` slots.
     unsafe { nodes.set_len(total) };
-    Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished).with_meta(true, excluded)
+    Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished)
+        .with_meta(true, excluded)
+        .with_clones(clones.into_iter().collect::<IdMap<CloneInfo>>())
 }
 
 /// Subtrees smaller than this are flattened on the current thread.
@@ -630,12 +824,33 @@ const PARALLEL_FLATTEN: usize = 8192;
 /// Writes the subtree of `dir` into `out`, which has exactly `dir.nodes`
 /// slots and starts at node `id`: the folder, its files, then the subtree of
 /// each subfolder. Subtrees are independent, so large ones are written in
-/// parallel.
-fn fill(dir: DirTmp, id: NodeId, parent: NodeId, out: &mut [MaybeUninit<Node>]) {
+/// parallel. Returns the clone information of the files, by node id.
+fn fill(
+    dir: DirTmp,
+    id: NodeId,
+    parent: NodeId,
+    out: &mut [MaybeUninit<Node>],
+) -> Vec<(NodeId, CloneInfo)> {
     debug_assert_eq!(out.len(), dir.nodes);
     let parallel = dir.nodes >= PARALLEL_FLATTEN;
     let mut node = dir_node(&dir, parent);
-    let DirTmp { files, dirs, .. } = dir;
+    let DirTmp {
+        files,
+        dirs,
+        clones: dir_clones,
+        ..
+    } = dir;
+    // Files get the ids right after their folder, in order.
+    let file_id = |index: u32| id + 1 + index;
+    let mut clones: Vec<(NodeId, CloneInfo)> = dir_clones
+        .into_iter()
+        .map(|(index, mut info)| {
+            if let CloneMark::Of(k) = info.mark {
+                info.mark = CloneMark::Of(file_id(k));
+            }
+            (file_id(index), info)
+        })
+        .collect();
     let (head, rest) = out.split_at_mut(1);
     let (file_slots, mut rest) = rest.split_at_mut(files.len());
 
@@ -675,13 +890,17 @@ fn fill(dir: DirTmp, id: NodeId, parent: NodeId, out: &mut [MaybeUninit<Node>]) 
     head[0].write(node);
 
     if parallel {
-        jobs.into_par_iter()
-            .for_each(|(d, cid, slots)| fill(d, cid, id, slots));
+        let below: Vec<Vec<(NodeId, CloneInfo)>> = jobs
+            .into_par_iter()
+            .map(|(d, cid, slots)| fill(d, cid, id, slots))
+            .collect();
+        below.into_iter().for_each(|b| clones.extend(b));
     } else {
         for (d, cid, slots) in jobs {
-            fill(d, cid, id, slots);
+            clones.extend(fill(d, cid, id, slots));
         }
     }
+    clones
 }
 
 fn default_threads(rescan: bool) -> usize {

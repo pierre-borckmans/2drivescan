@@ -284,6 +284,10 @@ pub struct Suggestion {
     pub focus: Option<NodeId>,
     pub path: Option<String>,
     pub size: u64,
+    /// About how much removing it frees, when that is less than `size`
+    /// (blocks shared with APFS clones elsewhere stay on disk).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimable: Option<u64>,
     /// Number of items the suggestion covers.
     pub count: usize,
     /// Items to put in the Collector (empty for information-only suggestions).
@@ -355,6 +359,7 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
             focus,
             path,
             size,
+            reclaimable: None,
             count,
             ids: Vec::new(),
             truncated: false,
@@ -457,9 +462,10 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                 }
             }
         };
-        let Some(s) = suggestion.filter(|s| s.size >= MIN_SIZE && s.count > 0) else {
+        let Some(mut s) = suggestion.filter(|s| s.size >= MIN_SIZE && s.count > 0) else {
             continue;
         };
+        s.reclaimable = reclaimable(tree, &s).filter(|&r| r < s.size);
         // The same tool can live in two places (LM Studio); keep the larger.
         if let Some(prev) = out.iter_mut().find(|p| p.key == s.key) {
             if s.size > prev.size {
@@ -473,6 +479,21 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
     out
 }
 
+/// What removing a suggestion's items frees, as far as the scan knows.
+fn reclaimable(tree: &Tree, s: &Suggestion) -> Option<u64> {
+    if !s.ids.is_empty() {
+        let (mut size, mut frees) = (0u64, 0u64);
+        for &id in &s.ids {
+            size += tree.get(id).map_or(0, |n| n.size);
+            frees += tree.reclaimable(id);
+        }
+        // Items beyond the ones listed count fully.
+        return Some(frees + s.size.saturating_sub(size));
+    }
+    let id = tree.find_path(Path::new(s.path.as_deref()?))?;
+    Some(tree.reclaimable(id))
+}
+
 // ------------------------------------------------------------------ CSV export
 
 /// Files at least this big get their own row; folders always do.
@@ -484,7 +505,8 @@ const CSV_MAX_ROWS: usize = 1_000_000;
 /// number of rows.
 pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std::io::Result<usize> {
     // UTF-8 byte order mark: spreadsheet apps then read names correctly.
-    out.write_all("\u{feff}Path,Type,Size (bytes),Size,Items,Modified\n".as_bytes())?;
+    // New columns go at the end, so existing spreadsheets keep working.
+    out.write_all("\u{feff}Path,Type,Size (bytes),Size,Items,Modified,Frees (bytes)\n".as_bytes())?;
     let mut rows = 0;
     let mut stack: Vec<(NodeId, String)> = vec![(id, tree.path_of(id).display().to_string())];
     let sep = std::path::MAIN_SEPARATOR;
@@ -497,15 +519,23 @@ pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std:
         } else {
             date(n.mtime)
         };
+        // What moving it to the Trash frees: less than its size for APFS
+        // clones that share blocks with files elsewhere.
+        let frees = if n.kind == Kind::Hidden {
+            String::new()
+        } else {
+            tree.reclaimable(cur).to_string()
+        };
         writeln!(
             out,
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{}",
             quote(&path),
             kind,
             n.size,
             human(n.size),
             n.items,
-            modified
+            modified,
+            frees
         )?;
         rows += 1;
         if rows >= CSV_MAX_ROWS {

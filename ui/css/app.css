@@ -3270,3 +3270,30 @@ kbd {
   cursor: default;
   pointer-events: none;
 }
+
+/* APFS clones: notes where shared space changes what removing frees. */
+.dup-note,
+.types-note {
+  margin: 2px 8px 6px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.types-note {
+  margin-top: 10px;
+}
+
+.dup-note .icon,
+.types-note .icon,
+.modal-note .icon {
+  width: 11px;
+  height: 11px;
+  vertical-align: -1px;
+}
+
+.modal p.modal-note {
+  margin-top: -8px;
+  color: var(--text-3);
+  font-size: 12px;
+}
