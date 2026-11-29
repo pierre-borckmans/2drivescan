@@ -219,6 +219,14 @@ fn single(root: &Path, args: &Args) {
     if args.allocs {
         line += &format!(" allocs={}", ALLOCS.load(Ordering::Relaxed));
     }
+    if s.overlap > 0 {
+        line += &format!(
+            " overlap={}{} live_bytes={}",
+            s.overlap,
+            if s.overlap_estimated { "~" } else { "" },
+            progress.bytes.load(Ordering::Relaxed)
+        );
+    }
     line += &format!(" fingerprint={:016x}", fingerprint(&tree));
     if args.post {
         let t = Instant::now();

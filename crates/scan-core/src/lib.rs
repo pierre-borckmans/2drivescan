@@ -2,6 +2,8 @@
 //! the UI navigates.
 
 pub mod category;
+#[cfg(test)]
+mod clone_tests;
 pub mod duplicates;
 pub mod history;
 mod listing;

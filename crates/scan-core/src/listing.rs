@@ -32,6 +32,25 @@ pub(crate) struct RawEntry {
     pub nlink: u32,
     /// Modification time in nanoseconds since the Unix epoch; 0 when unknown.
     pub mtime: i64,
+    /// Set for files that may share blocks with other files (APFS clones,
+    /// macOS only).
+    pub clone: Option<CloneAttrs>,
+}
+
+/// What APFS reports about a file that may share blocks with other files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CloneAttrs {
+    /// Bytes only this file uses.
+    pub private: u64,
+    /// Files that are exact clones of each other share this id (until one of
+    /// them is changed).
+    pub id: u64,
+    /// How many files have this clone id; 0 when unknown.
+    pub refcnt: u32,
+    /// Logical length of the file in bytes.
+    pub len: u64,
+    /// Every block of the file is shared with another file.
+    pub all: bool,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +132,7 @@ pub(crate) fn list_dir_std(path: &Path) -> Result<Listing, ListError> {
             ino: 0,
             nlink: 1,
             mtime: 0,
+            clone: None,
         };
         match entry.metadata() {
             Ok(md) => fill(&mut raw, &md),
@@ -147,6 +167,7 @@ pub(crate) fn stat(path: &Path) -> io::Result<RawEntry> {
         ino: 0,
         nlink: 1,
         mtime: 0,
+        clone: None,
     };
     fill(&mut raw, &md);
     // The bulk listing on macOS does not report folder sizes (negligible on
@@ -225,7 +246,7 @@ pub fn disable_cloud_downloads() {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{EntryKind, Listing, RawEntry};
+    use super::{CloneAttrs, EntryKind, Listing, RawEntry};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::fs::File;
@@ -254,6 +275,16 @@ mod macos {
     const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
     const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
     const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+    // With FSOPT_ATTR_CMN_EXTENDED these go in the fork attribute field.
+    const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+    const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
+    const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+    const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
+    const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x0000_0020;
+    // <sys/stat.h>
+    const EF_MAY_SHARE_BLOCKS: u64 = 0x0000_0001;
+    const EF_SHARES_ALL_BLOCKS: u64 = 0x0000_0040;
 
     const VREG: u32 = 1;
     const VDIR: u32 = 2;
@@ -338,9 +369,14 @@ mod macos {
                 | ATTR_CMN_FILEID,
             volattr: 0,
             dirattr: 0,
-            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE,
-            forkattr: 0,
+            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
+            // Clone information (APFS). Other file systems leave it out.
+            forkattr: ATTR_CMNEXT_PRIVATESIZE
+                | ATTR_CMNEXT_CLONEID
+                | ATTR_CMNEXT_EXT_FLAGS
+                | ATTR_CMNEXT_CLONE_REFCNT,
         };
+        let mut options = FSOPT_ATTR_CMN_EXTENDED;
         let mut out = Listing::default();
         BUF.with(|cell| {
             let mut buf = cell.borrow_mut();
@@ -353,11 +389,18 @@ mod macos {
                         (&mut attrs as *mut AttrList).cast(),
                         buf.as_mut_ptr().cast(),
                         buf.len(),
-                        0,
+                        options,
                     )
                 };
                 if count < 0 {
                     let err = io::Error::last_os_error();
+                    // A file system that rejects the clone attributes: list
+                    // it without them.
+                    if err.raw_os_error() == Some(22) && options != 0 && out.entries.is_empty() {
+                        options = 0;
+                        attrs.forkattr = 0;
+                        continue;
+                    }
                     // ENOTSUP, EINVAL, ENOSYS, EOPNOTSUPP
                     let unsupported = matches!(err.raw_os_error(), Some(45 | 22 | 78 | 102));
                     return Err(if unsupported && out.entries.is_empty() {
@@ -415,6 +458,7 @@ mod macos {
     fn parse_fields(e: &[u8], dir: &Path, out: &mut Listing) -> Option<()> {
         let common = u32_at(e, OFF_RETURNED);
         let file = u32_at(e, OFF_RETURNED + 12);
+        let fork = u32_at(e, OFF_RETURNED + 16);
         let mut c = Cursor { e, pos: HEADER_LEN };
 
         if common & ATTR_CMN_NAME == 0 {
@@ -463,6 +507,32 @@ mod macos {
         } else {
             None
         };
+        let len = if file & ATTR_FILE_DATALENGTH != 0 {
+            i64_at(e, c.take(8)?).max(0) as u64
+        } else {
+            0
+        };
+        // Clone attributes, in bit order; each one may be missing.
+        let private = if fork & ATTR_CMNEXT_PRIVATESIZE != 0 {
+            Some(i64_at(e, c.take(8)?).max(0) as u64)
+        } else {
+            None
+        };
+        let clone_id = if fork & ATTR_CMNEXT_CLONEID != 0 {
+            u64_at(e, c.take(8)?)
+        } else {
+            0
+        };
+        let ext_flags = if fork & ATTR_CMNEXT_EXT_FLAGS != 0 {
+            u64_at(e, c.take(8)?)
+        } else {
+            0
+        };
+        let refcnt = if fork & ATTR_CMNEXT_CLONE_REFCNT != 0 {
+            u32_at(e, c.take(4)?)
+        } else {
+            0
+        };
 
         let kind = match objtype {
             VDIR => EntryKind::Dir,
@@ -486,6 +556,19 @@ mod macos {
             },
         };
 
+        let clone = match private {
+            Some(private) if kind == EntryKind::File && ext_flags & EF_MAY_SHARE_BLOCKS != 0 => {
+                Some(CloneAttrs {
+                    private: private.min(size),
+                    id: clone_id,
+                    refcnt,
+                    len,
+                    all: ext_flags & EF_SHARES_ALL_BLOCKS != 0,
+                })
+            }
+            _ => None,
+        };
+
         out.entries.push(RawEntry {
             name,
             kind,
@@ -494,6 +577,7 @@ mod macos {
             ino,
             nlink,
             mtime,
+            clone,
         });
         Some(())
     }
@@ -566,5 +650,41 @@ mod tests {
                 assert_eq!(b.nlink, s.nlink, "{}", b.name);
             }
         }
+    }
+
+    /// APFS clones are reported with their private size and clone id.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_listing_reports_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let golden = dir.path().join("golden");
+        let mut f = fs::File::create(&golden).unwrap();
+        f.write_all(&vec![3u8; 1 << 20]).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let copy = dir.path().join("copy");
+        let cloned = std::process::Command::new("cp")
+            .arg("-c")
+            .arg(&golden)
+            .arg(&copy)
+            .status()
+            .is_ok_and(|s| s.success());
+        let mut plain = fs::File::create(dir.path().join("plain")).unwrap();
+        plain.write_all(&vec![4u8; 1 << 16]).unwrap();
+        plain.sync_all().unwrap();
+
+        let listing = list_dir(dir.path()).unwrap();
+        let find = |n: &str| listing.entries.iter().find(|e| &*e.name == n).unwrap();
+        assert_eq!(find("plain").clone, None);
+        let (true, Some(a), Some(b)) = (cloned, find("golden").clone, find("copy").clone) else {
+            eprintln!("no clone support here (not APFS?), skipped");
+            return;
+        };
+        assert!(a.all && b.all);
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.private, 0);
+        assert_eq!(b.private, 0);
+        assert_eq!(a.refcnt, 2);
+        assert_eq!(a.len, 1 << 20);
     }
 }

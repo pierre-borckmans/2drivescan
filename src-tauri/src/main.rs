@@ -131,6 +131,10 @@ struct TypeTotals {
     cats: [u64; scan_core::CATEGORY_COUNT],
     hidden: u64,
     total: u64,
+    /// Clone bytes counted more than once in `cats` and `total` (see
+    /// `Tree::overlap_below`).
+    overlap: u64,
+    overlap_estimated: bool,
 }
 
 #[derive(Serialize)]
@@ -146,6 +150,15 @@ struct ResolvedItem {
     /// A protected folder (see `protect`); the Collector refuses it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
+    /// Bytes shared with APFS clones elsewhere (see `Tree::shared`).
+    #[serde(skip_serializing_if = "is_zero")]
+    shared: u64,
+    /// About how much moving it to the Trash frees (see `Tree::reclaimable`).
+    reclaimable: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize)]
@@ -311,7 +324,9 @@ fn write_current(app: &AppHandle) {
 fn add_hidden_space(tree: &mut Tree, volume: Option<&Volume>) {
     if let Some(v) = volume {
         let used = v.total.saturating_sub(v.available);
-        let hidden = used.saturating_sub(tree.stats().size);
+        // Clones counted more than once do not take that space on disk.
+        let stats = tree.stats();
+        let hidden = used.saturating_sub(stats.size.saturating_sub(stats.overlap));
         if hidden > 64 * 1024 * 1024 && hidden > used / 200 {
             tree.add_hidden_space(hidden, &volumes::hidden_parts(v));
         }
@@ -852,13 +867,20 @@ struct DupFile {
     path: String,
     size: u64,
     cat: u8,
+    /// Bytes shared with APFS clones (removing the file does not free them).
+    #[serde(skip_serializing_if = "is_zero")]
+    shared: u64,
 }
 
 #[derive(Serialize, Clone)]
 struct DupGroupOut {
     len: u64,
+    /// Space one copy frees (without blocks shared with APFS clones).
     size: u64,
     wasted: u64,
+    /// Some copies share blocks with clones: `size` is less than their size.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
     files: Vec<DupFile>,
 }
 
@@ -940,11 +962,8 @@ fn find_duplicates(
                     Ok(groups
                         .iter()
                         .take(MAX_DUP_GROUPS)
-                        .map(|g| DupGroupOut {
-                            len: g.len,
-                            size: g.size,
-                            wasted: g.wasted(),
-                            files: g
+                        .map(|g| {
+                            let files: Vec<DupFile> = g
                                 .ids
                                 .iter()
                                 .filter_map(|&f| {
@@ -955,9 +974,17 @@ fn find_duplicates(
                                         path: t.path_of(f).display().to_string(),
                                         size: n.size,
                                         cat: n.category as u8,
+                                        shared: t.shared(f),
                                     })
                                 })
-                                .collect(),
+                                .collect();
+                            DupGroupOut {
+                                len: g.len,
+                                size: g.size,
+                                wasted: g.wasted(),
+                                shared: files.iter().any(|f| f.shared > 0),
+                                files,
+                            }
                         })
                         .collect())
                 })
@@ -1049,6 +1076,8 @@ fn type_totals(state: State<'_, AppState>, id: NodeId) -> CmdResult<TypeTotals> 
             cats: t.category_totals(id),
             hidden: t.hidden_below(id),
             total: node.size,
+            overlap: t.overlap_below(id),
+            overlap_estimated: t.overlap().1,
         })
     })
 }
@@ -1090,6 +1119,8 @@ fn resolve_items(state: State<'_, AppState>, ids: Vec<NodeId>) -> CmdResult<Vec<
                     path: t.path_of(id).display().to_string(),
                     covered: covered.contains(&id),
                     locked: n.kind != scan_core::Kind::Hidden && protect::is_locked(&t.path_of(id)),
+                    shared: t.shared(id),
+                    reclaimable: t.reclaimable(id),
                 }
             })
             .collect())
@@ -1202,7 +1233,9 @@ async fn trash_nodes(
             .map_err(|_| "state poisoned".to_string())?;
         guard.as_mut().map(|tree| {
             for &id in &removed {
-                freed += tree.remove(id).unwrap_or(0);
+                // Blocks shared with clones that stay are not freed.
+                let reclaimable = tree.reclaimable(id);
+                freed += tree.remove(id).unwrap_or(0).min(reclaimable);
             }
             tree.stats()
         })
