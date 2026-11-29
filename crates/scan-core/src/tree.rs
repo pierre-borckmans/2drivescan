@@ -168,6 +168,10 @@ pub struct ViewNode {
     /// Number of exact clones of this file in the same folder.
     #[serde(skip_serializing_if = "is_zero")]
     pub clones: u64,
+    /// About how much moving it to the Trash frees, when clones make that
+    /// differ from its size (see [`Tree::reclaimable`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frees: Option<u64>,
     /// Folders: bytes of clones below it counted more than once in `size`
     /// (see [`Tree::overlap_below`]).
     #[serde(skip_serializing_if = "is_zero")]
@@ -200,6 +204,8 @@ pub struct ItemHit {
     pub clone_of: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub clones: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frees: Option<u64>,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -211,6 +217,7 @@ struct CloneView {
     shared: u64,
     clone_of: Option<String>,
     clones: u64,
+    frees: Option<u64>,
 }
 
 /// A direct child with its change since the previous scan.
@@ -690,11 +697,15 @@ impl Tree {
             shared: self.shared(id),
             clone_of: None,
             clones: 0,
+            frees: None,
         };
         match self.clone_info(id).map(|c| c.mark) {
             Some(CloneMark::Of(k)) => v.clone_of = self.get(k).map(|k| k.name.to_string()),
             Some(CloneMark::Copies(c)) => v.clones = c as u64,
             _ => {}
+        }
+        if v.shared > 0 || v.clones > 0 || self.overlap_below(id) > 0 {
+            v.frees = Some(self.reclaimable(id));
         }
         v
     }
@@ -1019,6 +1030,7 @@ impl Tree {
             shared: cv.shared,
             clone_of: cv.clone_of,
             clones: cv.clones,
+            frees: cv.frees,
             overlap: self.overlap_below(id),
             delta: None,
             new: false,
@@ -1068,6 +1080,7 @@ impl Tree {
                 shared: 0,
                 clone_of: None,
                 clones: 0,
+                frees: None,
                 overlap: 0,
                 delta: None,
                 new: false,
@@ -1104,6 +1117,7 @@ impl Tree {
                 shared: 0,
                 clone_of: None,
                 clones: 0,
+                frees: None,
                 overlap: 0,
                 delta: None,
                 new: false,
@@ -1181,6 +1195,7 @@ impl Tree {
             shared: cv.shared,
             clone_of: cv.clone_of,
             clones: cv.clones,
+            frees: cv.frees,
         }
     }
 

@@ -84,6 +84,24 @@ function displayName(node) {
 }
 
 /** "+1.2 GB" / "−300 MB" for a change in size. */
+/** Size with clones counted once (folders whose clones overlap). */
+const countedOnce = (node) => Math.max(0, node.size - (node.overlap || 0));
+
+/**
+ * What APFS clones mean for an item, in one sentence, or '' when nothing:
+ * an exact clone of a sibling, an original with clones next to it, or space
+ * shared with clones elsewhere.
+ */
+function cloneNote(item) {
+  if (item.clone_of) return t('clone_of', { name: item.clone_of });
+  if (item.clones > 0) return t(item.clones === 1 ? 'clone_has_one' : 'clone_has', { n: count(item.clones) });
+  const lines = [];
+  if (item.overlap > 0) lines.push(t('clone_overlap', { size: bytes(countedOnce(item)), overlap: bytes(item.overlap) }));
+  // The scan root cannot go to the Trash.
+  if (item.shared > 0 && item.frees != null && item.id !== state.rootId) lines.push(t('clone_shared', { shared: bytes(item.shared), frees: bytes(item.frees) }));
+  return lines.join(' ');
+}
+
 function signedBytes(n) {
   if (!n) return bytes(0);
   return `${n > 0 ? '+' : '−'}${bytes(Math.abs(n))}`;
@@ -748,7 +766,8 @@ function renderCenter(node = null, { hoverCenter = false } = {}) {
   if (!el || !state.view) return;
   const focus = state.view.root;
   const n = node || focus;
-  const [num, unit] = bytesParts(n.size);
+  // Folders show their size with clones counted once.
+  const [num, unit] = bytesParts(n.kind === 'dir' ? countedOnce(n) : n.size);
   let sub;
   if (node && node !== focus) sub = percent(node.size, focus.size);
   else if (n.kind === 'dir') sub = itemsLabel(n.items);
@@ -795,7 +814,8 @@ function renderUsage() {
       }</div>${purgeable > 0 ? `<div class="usage-purgeable" style="width:${(purgeable / v.total) * 100}%"></div>` : ''}</div>
       <div class="usage-text"><b>${esc(bytes(used))}</b> ${esc(t('used').toLowerCase())} · <b>${esc(bytes(v.available))}</b> ${esc(t('free').toLowerCase())}${tail}</div>`;
   } else {
-    el.innerHTML = `<div class="usage-text">${icon('folder')} <b>${esc(bytes(state.result.stats.size))}</b> ${esc(t('total_on_disk'))}</div>`;
+    const s = state.result.stats;
+    el.innerHTML = `<div class="usage-text">${icon('folder')} <b>${esc(bytes(Math.max(0, s.size - (s.overlap || 0))))}</b> ${esc(t('total_on_disk'))}</div>`;
     el.querySelector('.icon').style.cssText = 'width:14px;height:14px;vertical-align:-2px;margin-right:4px';
   }
   el.onmouseenter = showUsageTooltip;
@@ -867,6 +887,15 @@ function showUsageTooltip() {
   const row = (swatch, label, size, sub = false) =>
     `<div class="tt-row${sub ? ' tt-row-sub' : ''}"><span class="tt-swatch ${swatch}"></span><span class="tt-label">${esc(label)}</span><span class="tt-val">${esc(size == null ? '' : bytes(size))}</span><span class="tt-pct">${esc(size == null ? '' : percent(size, v.total))}</span></div>`;
   let rows = row('sw-files', t('usage_files'), used - hidden);
+  // Clones the scan found more than once; already left out of the files.
+  const stats = state.result.stats;
+  if (stats.overlap > 0) {
+    const label = t('usage_overlap');
+    rows += `<div class="tt-row tt-row-sub"><span class="tt-swatch sw-none"></span><span class="tt-label">${esc(label)}</span><span class="tt-val">${esc(`${stats.overlap_estimated ? '~' : ''}${bytes(stats.overlap)}`)}</span><span class="tt-pct"></span></div>`;
+  }
+  // Counted once, the files should fit in the used space; say so when not.
+  const scanned = Math.max(0, stats.size - (stats.hidden || 0) - (stats.overlap || 0));
+  const over = scanned > used ? scanned - used : 0;
   if (hidden > 0) {
     rows += row('sw-hidden', t('hidden_space'), hidden);
     // Named volumes first, the leftover last.
@@ -885,6 +914,7 @@ function showUsageTooltip() {
     <div class="tt-sub">${esc(t('usage_of', { total: bytes(v.total) }))}</div>
     <div class="tt-rows">${rows}</div>
     ${hidden > 0 ? `<div class="tt-hint">${esc(t('usage_hint'))}</div>` : ''}
+    ${over > used / 200 ? `<div class="tt-hint">${icon('info')} ${esc(t('usage_over', { size: bytes(over) }))}</div>` : ''}
     ${hasSpaceDetails() ? `<div class="tt-hint">${icon('info')} ${esc(t('usage_click'))}</div>` : ''}`;
   tip.hidden = false;
   const box = el.getBoundingClientRect();
@@ -1103,7 +1133,8 @@ function renderPanelHead() {
   const root = state.view.root;
   $('#p-title').textContent = displayName(root);
   $('#p-title').title = state.view.path;
-  $('#p-sub').textContent = `${bytes(root.size)} · ${itemsLabel(root.items)}`;
+  $('#p-sub').textContent = `${bytes(countedOnce(root))} · ${itemsLabel(root.items)}`;
+  $('#p-sub').title = cloneNote(root);
 }
 
 // ------------------------------------------------------------------ side panel
@@ -1120,7 +1151,9 @@ function rowHtml(item, { total, sub = null, showPct = true, meta = null, pct = n
       <div class="bar" style="--pct:${share};background:${barColor || color}"></div>
       <div class="glyph${item.kind === 'group' ? ' group' : ''}" style="background:${color}">${icon(glyphIcon)}</div>
       <div class="label">
-        <div class="name" title="${esc(displayName(item))}">${esc(displayName(item))}${item.locked ? `<span class="locked-badge" title="${esc(t('locked_item'))}">${icon('lock')}</span>` : ''}</div>
+        <div class="name" title="${esc(displayName(item))}">${esc(displayName(item))}${item.locked ? `<span class="locked-badge" title="${esc(t('locked_item'))}">${icon('lock')}</span>` : ''}${
+          item.kind !== 'dir' && (item.shared > 0 || item.clone_of || item.clones > 0) ? `<span class="locked-badge clone-badge" title="${esc(cloneNote(item))}">${icon('copy')}</span>` : ''
+        }</div>
         ${sub ? `<div class="sub" title="${esc(sub)}">${esc(sub)}</div>` : ''}
       </div>
       <div class="meta">${meta ?? `<div class="size">${esc(bytes(item.size))}</div>${showPct ? `<div class="pct">${esc(percent(item.size, total))}</div>` : ''}`}</div>
@@ -1277,9 +1310,10 @@ function renderDuplicates(body) {
   }
   const groups = r.groups
     .map((g, i) => {
-      g.files.forEach((f) => state.rows.set(f.id, { id: f.id, name: f.name, size: f.size, kind: 'file', cat: f.cat }));
+      const item = (f) => ({ id: f.id, name: f.name, size: f.size, kind: 'file', cat: f.cat, shared: f.shared || 0, frees: f.shared ? Math.max(0, f.size - f.shared) : null });
+      g.files.forEach((f) => state.rows.set(f.id, item(f)));
       const files = g.files
-        .map((f) => rowHtml({ id: f.id, name: f.name, size: f.size, kind: 'file', cat: f.cat }, { total: 0, sub: `\u200e${f.path.slice(0, Math.max(0, f.path.length - f.name.length - 1))}\u200e`, showPct: false }))
+        .map((f) => rowHtml(item(f), { total: 0, sub: `\u200e${f.path.slice(0, Math.max(0, f.path.length - f.name.length - 1))}\u200e`, showPct: false }))
         .join('');
       return `
         <div class="dup-group">
@@ -1288,6 +1322,7 @@ function renderDuplicates(body) {
             <span class="dup-extra">${esc(t('dup_extra', { size: bytes(g.wasted) }))}</span>
             <button class="btn btn-sm ghost" type="button" data-dup="${i}">${esc(t('dup_collect'))}</button>
           </div>
+          ${g.shared ? `<div class="dup-note">${icon('copy')} ${esc(t('dup_clones'))}</div>` : ''}
           ${files}
         </div>`;
     })
@@ -1387,7 +1422,7 @@ async function renderCleanup(body, token) {
           <div class="sugg-text">
             <b>${esc(t(`s_${key}`))}</b>
             <p>${esc(t(`s_${key}_d`))}</p>
-            <span class="sugg-meta"><b>${esc(bytes(sg.size))}</b>${esc(countText)}</span>
+            <span class="sugg-meta"><b>${esc(bytes(sg.size))}</b>${esc(countText)}${sg.reclaimable != null && bytes(sg.reclaimable) !== bytes(sg.size) ? ` · ${esc(t('clean_frees', { size: bytes(sg.reclaimable) }))}` : ''}</span>
           </div>
           ${sg.command ? `<div class="sugg-cmd"><code>${esc(sg.command)}</code></div>` : ''}
           <div class="sugg-actions">
@@ -1450,7 +1485,12 @@ function typesHtml(tt) {
       </div>`,
     )
     .join('');
-  return `<div class="types-bar">${bar}</div>${rows}`;
+  // Category totals count clones at their full size; the note gives the
+  // total with clones counted once.
+  const note = tt.overlap > 0
+    ? `<div class="types-note">${icon('copy')} ${esc(t('types_overlap', { size: `${tt.overlap_estimated ? '~' : ''}${bytes(tt.overlap)}`, total: bytes(Math.max(0, tt.total - tt.overlap)) }))}</div>`
+    : '';
+  return `<div class="types-bar">${bar}</div>${rows}${note}`;
 }
 
 function markRow(id) {
@@ -1527,6 +1567,8 @@ function showTooltip(node, e) {
     }
   }
   else if (node.locked) hint = `<div class="tt-hint">${icon('lock')} ${esc(t('locked_hint'))}</div>`;
+  const clones = node.kind === 'hidden' || node.kind === 'group' ? '' : cloneNote(node);
+  if (clones) hint += `<div class="tt-hint">${icon('copy')} ${esc(clones)}</div>`;
   const sub = node.kind === 'group' ? t('smaller_items', { n: count(node.items) }) : node.kind === 'dir' ? itemsLabel(node.items) : '';
   const change =
     node.delta != null && state.compare
@@ -1730,6 +1772,13 @@ function collectorTotal() {
   return total;
 }
 
+/** What moving the Collector to the Trash frees: less than its size for clones. */
+function collectorFrees() {
+  let frees = 0;
+  for (const it of state.collector.values()) if (!it.covered) frees += it.reclaimable ?? it.size;
+  return frees;
+}
+
 function renderCollector() {
   const el = $('#collector');
   if (!el) return;
@@ -1741,6 +1790,7 @@ function renderCollector() {
     return;
   }
   const total = collectorTotal();
+  const frees = collectorFrees();
   const live = items.filter((i) => !i.covered).length;
   const SHOWN = 120;
   el.innerHTML = `
@@ -1761,7 +1811,7 @@ function renderCollector() {
       ${items.length > SHOWN ? `<div class="citem more">${esc(t('collector_more', { n: count(items.length - SHOWN) }))}</div>` : ''}
     </div>
     <div class="collector-actions">
-      <div class="collector-total"><b>${esc(bytes(total))}</b><span>${esc(t('collector_total', { n: live, size: '' }).replace(/ · $/, ''))}</span></div>
+      <div class="collector-total"${frees < total ? ` title="${esc(t('collector_frees', { size: bytes(frees) }))}"` : ''}><b>${esc(bytes(frees < total ? frees : total))}</b><span>${esc(t('collector_total', { n: live, size: '' }).replace(/ · $/, ''))}</span></div>
       <button class="btn ghost" id="c-clear" type="button">${esc(t('clear'))}</button>
       <button class="btn danger" id="c-trash" type="button">${icon('trash')}${esc(t(isWindows() ? 'move_to_recycle' : 'move_to_trash'))}</button>
     </div>`;
@@ -1778,6 +1828,7 @@ function confirmTrash() {
   if (!items.length) return;
   const recycle = isWindows();
   const total = collectorTotal();
+  const frees = collectorFrees();
   const title =
     items.length === 1
       ? t(recycle ? 'confirm_title_recycle_one' : 'confirm_title_one', { name: items[0].name })
@@ -1789,7 +1840,8 @@ function confirmTrash() {
       <div class="modal" role="dialog" aria-modal="true">
         <div class="modal-icon">${icon('trash')}</div>
         <h3>${esc(title)}</h3>
-        <p>${esc(t(recycle ? 'confirm_body_recycle' : 'confirm_body', { size: bytes(total) }))}</p>
+        <p>${esc(t(recycle ? 'confirm_body_recycle' : 'confirm_body', { size: bytes(frees) }))}</p>
+        ${frees < total ? `<p class="modal-note">${icon('copy')} ${esc(t('confirm_clones', { size: bytes(total), shared: bytes(total - frees) }))}</p>` : ''}
         <div class="modal-list">
           ${shown.map((i) => `<div class="mrow"><span class="mpath" title="${esc(i.path)}">&lrm;${esc(i.path || i.name)}</span><b>${esc(bytes(i.size))}</b></div>`).join('')}
           ${items.length > shown.length ? `<div class="mrow"><span>${esc(t('and_more', { n: items.length - shown.length }))}</span><span></span></div>` : ''}
