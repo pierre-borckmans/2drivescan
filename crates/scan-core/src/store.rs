@@ -29,6 +29,14 @@
 //! (low bits: 0 none, 1 exact clone of the record number that follows, 2
 //! original of the number of clones that follows; bit 0x80: all blocks
 //! shared). Older readers stop after the last record and never see it.
+//!
+//! Since 2DriveScan 0.6 the clone information may be followed by where clones
+//! share blocks (flag `HEADER_SHARING`, see `sharing.rs`): a count of sets,
+//! per set its bytes, its number of files and their record numbers
+//! (ascending, each as the difference with the previous one); then the
+//! clone ids of exact clones whose blocks were mapped (a count, then the
+//! ids); then the record numbers of files that could not be mapped (a count,
+//! then ascending differences). Without it, changed clones are estimated.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -38,6 +46,7 @@ use serde::Serialize;
 
 use crate::category::{Category, CATEGORY_COUNT};
 use crate::history::HistoryMark;
+use crate::sharing::{SharedSet, Sharing};
 use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
 const MAGIC: &[u8; 6] = b"2DSCAN";
@@ -48,6 +57,7 @@ const HEADER_FILE_DATES: u8 = 1;
 const HEADER_HISTORY: u8 = 2;
 const HEADER_CLONES: u8 = 4;
 const HEADER_CLONE_AWARE: u8 = 8;
+const HEADER_SHARING: u8 = 16;
 const CLONE_ALL: u8 = 0x80;
 
 const FLAG_UNREADABLE: u8 = 1;
@@ -82,6 +92,9 @@ pub struct SavedScan {
     /// The scan looked for clones (files without clone information have none).
     #[serde(skip)]
     pub clone_aware: bool,
+    /// The clone information is followed by where clones share blocks.
+    #[serde(skip)]
+    pub sharing: bool,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -197,6 +210,9 @@ fn encode_header(s: &SavedScan, version: u16) -> io::Result<Vec<u8>> {
     if s.clone_aware {
         flags |= HEADER_CLONE_AWARE;
     }
+    if s.sharing {
+        flags |= HEADER_SHARING;
+    }
     h.push(flags);
     write_varint(&mut h, s.excluded.len() as u64)?;
     for e in &s.excluded {
@@ -239,6 +255,7 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
         history: None,
         clones: false,
         clone_aware: false,
+        sharing: false,
     };
     // Version 2 additions (absent in version 1 headers).
     if !r.is_empty() {
@@ -246,6 +263,7 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
         summary.file_dates = flag[0] & HEADER_FILE_DATES != 0;
         summary.clones = flag[0] & HEADER_CLONES != 0;
         summary.clone_aware = flag[0] & HEADER_CLONE_AWARE != 0;
+        summary.sharing = summary.clones && flag[0] & HEADER_SHARING != 0;
         let count = read_varint(&mut r)?;
         if count > 10_000 {
             return Err(bad("too many excluded folders"));
@@ -314,6 +332,11 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
         history: tree.history().cloned().filter(|_| version >= 2),
         clones: version >= 2 && !tree.clone_entries().is_empty(),
         clone_aware: version >= 2 && tree.is_clone_aware(),
+        sharing: false,
+    };
+    let summary = SavedScan {
+        sharing: summary.clones && tree.sharing().is_some(),
+        ..summary
     };
 
     if let Some(dir) = path.parent() {
@@ -368,6 +391,9 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
         if summary.clones {
             write_clones(&mut body, clones, &record_of)?;
         }
+        if let (true, Some(sharing)) = (summary.sharing, tree.sharing()) {
+            write_sharing(&mut body, sharing, &record_of)?;
+        }
         let mut out = body.finish().map_err(io::Error::other)?;
         out.flush()?;
         out.get_ref().sync_all()?;
@@ -411,6 +437,92 @@ fn write_clones(
         }
     }
     Ok(())
+}
+
+/// Writes ascending record numbers as differences.
+fn write_records(w: &mut impl Write, mut records: Vec<u32>) -> io::Result<()> {
+    records.sort_unstable();
+    records.dedup();
+    write_varint(w, records.len() as u64)?;
+    let mut last = 0u32;
+    for r in records {
+        write_varint(w, (r - last) as u64)?;
+        last = r;
+    }
+    Ok(())
+}
+
+/// Reads what [`write_records`] wrote; numbers that are not files of the
+/// tree are left out.
+fn read_records(r: &mut impl Read, nodes: &[Node]) -> io::Result<Vec<NodeId>> {
+    let count = read_varint(r)?;
+    if count > nodes.len() as u64 {
+        return Err(bad("too many records"));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    let mut record = 0u64;
+    for _ in 0..count {
+        record = record.saturating_add(read_varint(r)?);
+        if (record as usize) < nodes.len() && nodes[record as usize].kind != Kind::Dir {
+            out.push(record as NodeId);
+        }
+    }
+    Ok(out)
+}
+
+fn write_sharing(w: &mut impl Write, sharing: &Sharing, record_of: &IdMap<u32>) -> io::Result<()> {
+    let sets: Vec<(Vec<u32>, u64)> = sharing
+        .sets
+        .iter()
+        .map(|s| {
+            let records = s.members.iter().filter_map(|m| record_of.get(m).copied());
+            (records.collect::<Vec<u32>>(), s.bytes)
+        })
+        .filter(|(records, _)| records.len() > 1)
+        .collect();
+    write_varint(w, sets.len() as u64)?;
+    for (records, bytes) in sets {
+        write_varint(w, bytes)?;
+        write_records(w, records)?;
+    }
+    let mut ids: Vec<u64> = sharing.mapped_ids.iter().copied().collect();
+    ids.sort_unstable();
+    write_varint(w, ids.len() as u64)?;
+    for id in ids {
+        write_varint(w, id)?;
+    }
+    let failed = sharing
+        .failed
+        .iter()
+        .filter_map(|f| record_of.get(f).copied());
+    write_records(w, failed.collect())
+}
+
+fn read_sharing(r: &mut impl Read, nodes: &[Node]) -> io::Result<Sharing> {
+    let count = read_varint(r)?;
+    if count > nodes.len() as u64 {
+        return Err(bad("too many sets of clones"));
+    }
+    let mut sharing = Sharing::default();
+    for _ in 0..count {
+        let bytes = read_varint(r)?;
+        let members = read_records(r, nodes)?;
+        if members.len() > 1 {
+            sharing.sets.push(SharedSet {
+                members: members.into_boxed_slice(),
+                bytes,
+            });
+        }
+    }
+    let ids = read_varint(r)?;
+    if ids > nodes.len() as u64 {
+        return Err(bad("too many clone ids"));
+    }
+    for _ in 0..ids {
+        sharing.mapped_ids.insert(read_varint(r)?);
+    }
+    sharing.failed = read_records(r, nodes)?;
+    Ok(sharing)
 }
 
 /// Reads the clone information written by [`write_clones`]. Entries that do
@@ -612,6 +724,11 @@ pub fn load(path: &Path) -> io::Result<Tree> {
     } else {
         IdMap::default()
     };
+    let sharing = if summary.sharing {
+        Some(read_sharing(&mut body, &nodes)?)
+    } else {
+        None
+    };
 
     // Totals bottom-up: in pre-order every node comes after its parent.
     for i in (1..nodes.len()).rev() {
@@ -649,7 +766,7 @@ pub fn load(path: &Path) -> io::Result<Tree> {
     .with_meta(summary.file_dates, excluded)
     .with_history(summary.history)
     .with_clone_aware(summary.clone_aware)
-    .with_clones(clones))
+    .with_clone_data(clones, sharing))
 }
 
 #[cfg(test)]

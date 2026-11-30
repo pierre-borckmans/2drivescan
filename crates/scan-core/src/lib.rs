@@ -8,6 +8,7 @@ pub mod duplicates;
 pub mod history;
 mod listing;
 pub mod scanner;
+mod sharing;
 pub mod store;
 pub mod tree;
 

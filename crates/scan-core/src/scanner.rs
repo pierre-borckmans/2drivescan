@@ -25,7 +25,7 @@ use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -33,6 +33,7 @@ use serde::Serialize;
 use crate::category::{categorize, Category, CATEGORY_COUNT};
 use crate::history::{self, ChangeState, Changes, HistoryMark};
 use crate::listing::{self, CloneAttrs, EntryKind, ListError, RawEntry};
+use crate::sharing;
 use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
 /// Files at least this big are re-measured even inside unchanged folders:
@@ -76,6 +77,13 @@ pub struct Progress {
     pub reused: AtomicU64,
     /// Folders read again because the change history reported them.
     pub changed: AtomicU64,
+    /// After the walk: the blocks of clones are being mapped (macOS), in
+    /// this many pieces, of which `clones_done` are done.
+    pub measuring: AtomicBool,
+    pub clones_total: AtomicU64,
+    pub clones_done: AtomicU64,
+    /// How long mapping the clones took, in milliseconds.
+    pub measure_ms: AtomicU64,
     cancelled: AtomicBool,
     current: Mutex<String>,
 }
@@ -89,6 +97,10 @@ pub struct ProgressSnapshot {
     pub reused: u64,
     pub changed: u64,
     pub current: String,
+    /// Mapping the blocks of clones (see [`Progress::measuring`]).
+    pub measuring: bool,
+    pub clones_total: u64,
+    pub clones_done: u64,
 }
 
 impl Progress {
@@ -113,6 +125,9 @@ impl Progress {
             reused: self.reused.load(Ordering::Relaxed),
             changed: self.changed.load(Ordering::Relaxed),
             current: self.current.lock().map(|c| c.clone()).unwrap_or_default(),
+            measuring: self.measuring.load(Ordering::Relaxed),
+            clones_total: self.clones_total.load(Ordering::Relaxed),
+            clones_done: self.clones_done.load(Ordering::Relaxed),
         }
     }
 
@@ -813,10 +828,12 @@ fn flatten(
     let clones = fill(root, 0, NO_PARENT, &mut nodes.spare_capacity_mut()[..total]);
     // SAFETY: `fill` initialized exactly the first `total` slots.
     unsafe { nodes.set_len(total) };
-    Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished)
+    let mut tree = Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished)
         .with_meta(true, excluded)
-        .with_clone_aware(cfg!(target_os = "macos"))
-        .with_clones(clones.into_iter().collect::<IdMap<CloneInfo>>())
+        .with_clone_aware(cfg!(target_os = "macos"));
+    // The overlap of clones is worked out once their blocks are mapped.
+    tree.store_clones(clones.into_iter().collect::<IdMap<CloneInfo>>());
+    tree
 }
 
 /// Subtrees smaller than this are flattened on the current thread.
@@ -1028,7 +1045,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
     let unreadable = ctx.unreadable.load(Ordering::Relaxed);
     let excluded = opts.excluded.clone();
     Ok(pool.install(|| {
-        flatten(
+        let mut tree = flatten(
             root.to_path_buf(),
             tmp,
             unreadable,
@@ -1036,7 +1053,25 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
             finished,
             excluded,
         )
-        .with_history(mark)
+        .with_history(mark);
+        // Count clones once: map where their blocks are (this covers folders
+        // taken over from the previous scan too). An interrupted scan gets
+        // the estimate; the scan that continues it maps them.
+        let sharing = if finished {
+            let t = Instant::now();
+            let s = sharing::measure(&tree, progress);
+            progress
+                .measure_ms
+                .store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+            if s.is_none() && progress.is_cancelled() {
+                tree.mark_unfinished();
+            }
+            s
+        } else {
+            None
+        };
+        tree.set_sharing(sharing);
+        tree
     }))
 }
 

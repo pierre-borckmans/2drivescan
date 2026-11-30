@@ -13,7 +13,7 @@
 //! checked for identical results.
 //!
 //! Single runs, for A/B scripts (see `scripts/bench-ab.sh`):
-//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE] [--post] [--allocs] [--one-volume]
+//!   bench <path> --single [--threads N] [--previous FILE] [--save FILE] [--post] [--allocs] [--one-volume | --boot-volume]
 //!
 //! `ms` is the scan alone; `load_ms` (reading the previous scan) and
 //! `drop_ms` (freeing it) are what the app adds around it before it reports
@@ -21,9 +21,16 @@
 //! space, the first view, saving, and loading the saved scan back.
 //! `--allocs` counts heap allocations during the scan (slower; separate run).
 //! `--one-volume` stays on the volume of `<path>` (Unix), as the app does.
+//! `--boot-volume` scans `/` as the app does on macOS: the system and data
+//! volumes, without other volumes and `/System/Volumes`.
 //! When the scan found APFS clones, the line also has `overlap` (clone bytes
-//! counted more than once; `~` when estimated) and `live_bytes` (the live
-//! byte count, which leaves shared bytes out).
+//! counted more than once; `~` when estimated), `estimate` (what the estimate
+//! alone makes of it, without the mapped blocks), `clones_ms` (mapping where
+//! clones share blocks, part of `ms`) and `live_bytes` (the live byte count,
+//! which leaves shared bytes out).
+//!
+//! Mapping the clones of a saved scan again (files as they are now):
+//!   bench clones <file.2ds> [--runs N]
 //!
 //! The ceiling, on macOS: the same parallel walk with nothing but
 //! `getattrlistbulk` calls (same attributes, same threads) and no tree:
@@ -69,6 +76,7 @@ struct Args {
     openat: bool,
     known_count: bool,
     one_volume: bool,
+    boot_volume: bool,
 }
 
 fn parse() -> Args {
@@ -88,6 +96,7 @@ fn parse() -> Args {
         openat: false,
         known_count: false,
         one_volume: false,
+        boot_volume: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -109,6 +118,7 @@ fn parse() -> Args {
             "--openat" => out.openat = true,
             "--known-count" => out.known_count = true,
             "--one-volume" => out.one_volume = true,
+            "--boot-volume" => out.boot_volume = true,
             p => out.path = PathBuf::from(p),
         }
     }
@@ -121,6 +131,9 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("store") {
         return store_bench();
+    }
+    if std::env::args().nth(1).as_deref() == Some("clones") {
+        return clones_bench();
     }
     let args = parse();
     let root = std::fs::canonicalize(&args.path).expect("path");
@@ -194,12 +207,35 @@ fn options(args: &Args, previous: Option<Tree>) -> ScanOptions {
     });
     #[cfg(not(unix))]
     let allowed_devices = None;
-    ScanOptions {
+    let mut opts = ScanOptions {
         threads: args.threads,
         previous: previous.map(Arc::new),
         allowed_devices,
         ..Default::default()
+    };
+    #[cfg(unix)]
+    if args.boot_volume {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &str| std::fs::metadata(p).ok().map(|m| m.dev());
+        opts.allowed_devices = Some(
+            ["/", "/System/Volumes/Data"]
+                .into_iter()
+                .filter_map(dev)
+                .collect(),
+        );
+        opts.excluded = [
+            "/System/Volumes",
+            "/Volumes",
+            "/dev",
+            "/net",
+            "/home",
+            "/Network",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
     }
+    opts
 }
 
 fn single(root: &Path, args: &Args) {
@@ -248,10 +284,12 @@ fn single(root: &Path, args: &Args) {
             }
         });
         line += &format!(
-            " before_bytes={before} shared={} overlap={}{} live_bytes={}",
+            " before_bytes={before} shared={} overlap={}{} estimate={} clones_ms={} live_bytes={}",
             tree.shared(tree.root()),
             s.overlap,
             if s.overlap_estimated { "~" } else { "" },
+            tree.estimated_overlap(),
+            progress.measure_ms.load(Ordering::Relaxed),
             progress.bytes.load(Ordering::Relaxed)
         );
     }
@@ -319,6 +357,48 @@ fn store_bench() {
         loads[0],
         loads[runs - 1]
     );
+}
+
+/// Maps where the clones of a saved scan share blocks, as a scan does when
+/// it finishes, on the files as they are now.
+fn clones_bench() {
+    let mut args = std::env::args().skip(2);
+    let file = PathBuf::from(args.next().expect("bench clones <file.2ds> [--runs N]"));
+    let mut runs = 3;
+    if args.next().as_deref() == Some("--runs") {
+        runs = args.next().and_then(|v| v.parse().ok()).expect("--runs N");
+    }
+    let mut tree = store::load(&file).expect("load");
+    let s = tree.stats();
+    println!(
+        "size={} overlap_as_saved={}{} estimate={}",
+        s.size,
+        s.overlap,
+        if s.overlap_estimated { "~" } else { "" },
+        tree.estimated_overlap()
+    );
+    // The scan pool of a fresh scan on macOS (see `default_threads`).
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(4, 8);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("pool");
+    for _ in 0..runs {
+        let progress = Progress::new();
+        let t = Instant::now();
+        assert!(pool.install(|| tree.map_clones(&progress)), "not mapped");
+        let total_ms = ms(t);
+        let (overlap, estimated) = tree.overlap();
+        println!(
+            "clones_ms={total_ms:.0} pieces={} overlap={overlap}{} counted_once={} rss_mb={:.0}",
+            progress.clones_total.load(Ordering::Relaxed),
+            if estimated { "~" } else { "" },
+            tree.counted_once(tree.root()),
+            peak_rss() as f64 / 1e6,
+        );
+    }
 }
 
 fn ms(t: Instant) -> f64 {

@@ -201,6 +201,59 @@ length found 19 GB of overlap; grouping by length or name finds 210 GB. The
 total counted once is about 645 GB, between the private bytes alone
 (577.5 GB, a hard lower bound) and the volume's used space.
 
+## Mapping the blocks of changed clones
+
+The estimate above can't see what changed clones really share: VM images
+cloned from a golden image that was itself rebuilt from the previous
+generation keep blocks of older generations. Since then the scanner asks, at
+the end of a scan, where the blocks of those files are on the disk
+(`fcntl(F_LOG2PHYS_EXT)`, holes skipped with `SEEK_DATA`/`SEEK_HOLE`) and
+sweeps the physical ranges: a piece of disk used by k scanned files counts
+k - 1 times. See `crates/scan-core/src/sharing.rs`.
+
+Which files to map, measured on a saved scan of `/` with 627k groups of exact
+clones and 227 changed clones (8 threads, first version without pieces):
+
+| Mapped | Files opened | Time |
+|---|---|---|
+| Changed clones only | 227 | 4.0 s |
+| + one file per exact group of 1 MiB or more | 1,632 | 4.1 s |
+| + one file per exact group of 64 KiB or more | 16,354 | 8.7 s |
+| + one file of every exact group | 627,051 | 58 s |
+
+So changed clones are all mapped, and exact groups only from 1 MiB; smaller
+exact groups still count once by clone id. One 84 GB disk image with 1.2M
+extents takes 2.4 s on its own, so large files are mapped in 1 GiB pieces.
+The kernel call does not scale with threads (same scan, all 2.8M extents):
+
+| Threads | Time |
+|---|---|
+| 1 | 7.4 s |
+| 4 | 3.2 to 3.9 s |
+| 8 | 5.0 to 6.9 s |
+| 16 | 17.7 s |
+
+Mapping therefore runs on 4 threads of its own. A fresh scan of `/`
+(`bench / --single --boot-volume`, 7.1M files, 2,342 pieces, load average
+around 10 from other work) spent 3.4 s on it out of 77.6 s; mapping the saved
+result again took 4.2 to 5.4 s (`bench clones`), sweep and working out every
+folder's overlap included. The sets of files that share blocks are saved with
+the scan, so loading needs no mapping: 1.13 s for 8.3M nodes.
+
+On that scan (all files mapped, nothing estimated):
+
+| | Bytes |
+|---|---|
+| Allocated, every clone counted | 1,339.0 GB |
+| Overlap, estimate | 573.5 GB |
+| Overlap, mapped | 558.9 GB |
+| Counted once | 780.1 GB |
+| Used on the container (all volumes) | 915.9 GB |
+
+The estimate was 14.6 GB too high on this disk, not hundreds. The large hidden space
+seen in the app came from a scan that read less: 6.9M files and 1,151.8 GB
+allocated, against 7.1M files and 1,339.0 GB here.
+
 ## Tried and dropped
 
 | Idea | Result |
@@ -223,6 +276,8 @@ total counted once is about 645 GB, between the private bytes alone
 - Freeing the previous scan (90 ms) happens before the app reports the scan
   as done; it could move to a background thread in `main.rs`.
 - No cold-cache numbers (see above) and no measurements on Linux or Windows.
+- Every scan maps the clones again, rescans too (3 to 5 s on the disk above).
+  Extents of files whose size and date did not change could be kept.
 
 ## Reproducing
 

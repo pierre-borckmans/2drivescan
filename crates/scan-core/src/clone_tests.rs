@@ -1,9 +1,11 @@
 //! Tests for APFS clone accounting: shared bytes, exact clones in one
 //! folder, the overlap of clones counted more than once, saving and loading.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::category::{Category, CATEGORY_COUNT};
+use crate::sharing::{self, Sharing, Unit};
 use crate::store;
 use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tree, NO_PARENT};
 
@@ -374,6 +376,257 @@ fn clone_information_is_saved_and_loaded() {
     assert!(store::load(&file).unwrap().clone_entries().is_empty());
 }
 
+/// Files made of blocks of 1 MB, given as ranges of block numbers on the
+/// disk (`[start, end)`), with their clone information and the sets of
+/// files sharing blocks as a scan that mapped them would find.
+struct Mapped {
+    tree: Tree,
+    /// Blocks of each file, by path.
+    blocks: Vec<(String, HashSet<u64>)>,
+}
+
+fn mapped(files: &[(&str, &[(u64, u64)])]) -> Mapped {
+    let blocks: Vec<(String, HashSet<u64>)> = files
+        .iter()
+        .map(|(p, ranges)| {
+            let set: HashSet<u64> = ranges.iter().flat_map(|&(a, b)| a..b).collect();
+            (p.to_string(), set)
+        })
+        .collect();
+    let spec: Vec<(&str, u64)> = blocks
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.len() as u64 * MB))
+        .collect();
+    let tree = tree_of(&spec);
+    let mut users: HashMap<u64, usize> = HashMap::new();
+    for (_, b) in &blocks {
+        for &x in b {
+            *users.entry(x).or_default() += 1;
+        }
+    }
+    // What macOS reports: how much of each file other files share.
+    let mut map: IdMap<CloneInfo> = IdMap::default();
+    let mut units = Vec::new();
+    let mut ranges = Vec::new();
+    for (i, ((path, b), (_, file_ranges))) in blocks.iter().zip(files).enumerate() {
+        let node = id(&tree, path);
+        let shared = b.iter().filter(|x| users[x] > 1).count() as u64 * MB;
+        let size = b.len() as u64 * MB;
+        if shared > 0 {
+            map.insert(
+                node,
+                info(
+                    shared,
+                    CloneMark::None,
+                    100 + i as u64,
+                    size,
+                    shared == size,
+                ),
+            );
+        }
+        let unit = units.len() as u32;
+        units.push(Unit {
+            members: vec![node],
+            file: node,
+            len: size,
+            exact: None,
+        });
+        ranges.extend(file_ranges.iter().map(|&(a, b)| (a * MB, b * MB, unit)));
+    }
+    let found = sharing::sweep(ranges, &vec![1; units.len()]);
+    let sharing = Sharing {
+        sets: sharing::to_sets(found, &units),
+        ..Default::default()
+    };
+    Mapped {
+        tree: tree.with_clone_data(map, Some(sharing)),
+        blocks,
+    }
+}
+
+impl Mapped {
+    /// Blocks used by the files below `dir` ("" for all), and those of them
+    /// no file elsewhere uses, in bytes.
+    fn expected(&self, dir: &str, gone: &[&str]) -> (u64, u64) {
+        let inside = |p: &str| dir.is_empty() || p.starts_with(&format!("{dir}/"));
+        let live = self
+            .blocks
+            .iter()
+            .filter(|(p, _)| !gone.contains(&p.as_str()));
+        let (mut below, mut outside) = (HashSet::new(), HashSet::new());
+        for (p, b) in live {
+            if inside(p) {
+                below.extend(b.iter().copied());
+            } else {
+                outside.extend(b.iter().copied());
+            }
+        }
+        let only = below.difference(&outside).count() as u64;
+        (below.len() as u64 * MB, only * MB)
+    }
+
+    /// Every folder counts each block once, and frees what only it uses.
+    fn check(&self, gone: &[&str]) {
+        let t = &self.tree;
+        let mut dirs: Vec<String> = vec![String::new()];
+        for (p, _) in &self.blocks {
+            let mut cur = String::new();
+            for part in p.split('/').collect::<Vec<_>>().split_last().unwrap().1 {
+                cur = if cur.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{cur}/{part}")
+                };
+                if !dirs.contains(&cur) {
+                    dirs.push(cur.clone());
+                }
+            }
+        }
+        for d in &dirs {
+            let Some(node) = t.find_path(&Path::new("/scan").join(d)) else {
+                continue;
+            };
+            let (once, frees) = self.expected(d, gone);
+            assert_eq!(t.counted_once(node), once, "counted once of '{d}'");
+            // What files share is what macOS said during the scan: after a
+            // removal, blocks only the removed file shared count as shared
+            // still, so what a folder frees is checked before removals only.
+            if gone.is_empty() {
+                assert_eq!(t.reclaimable(node), frees, "frees of '{d}'");
+            }
+        }
+        let (total, _) = self.expected("", gone);
+        let size = t.stats().size;
+        assert_eq!(t.overlap(), (size - total, false));
+    }
+}
+
+#[test]
+fn mapped_clone_generations_count_every_block_once() {
+    // A golden image regenerated from the previous generation, with VM
+    // images cloned from different generations and changed afterwards:
+    // older clones keep blocks of older generations.
+    //   gen1: 0..100
+    //   gen2: gen1 with 0..40 rewritten (200..240)
+    //   gen3: gen2 with 40..70 rewritten (300..330)
+    let gen1: &[(u64, u64)] = &[(0, 100)];
+    let gen2: &[(u64, u64)] = &[(200, 240), (40, 100)];
+    let gen3: &[(u64, u64)] = &[(200, 240), (300, 330), (70, 100)];
+    let m = mapped(&[
+        ("golden/gen-1/image.asif", gen1),
+        ("golden/gen-2/image.asif", gen2),
+        ("golden/gen-3/image.asif", gen3),
+        // Cloned from gen1, then 90..100 rewritten.
+        ("vms/a/image.asif", &[(0, 90), (400, 410)]),
+        // Cloned from gen2 twice, one changed a little.
+        ("vms/b/image.asif", &[(200, 240), (40, 100)]),
+        ("vms/c/image.asif", &[(200, 240), (40, 95), (500, 505)]),
+        // Cloned from gen3, in another folder.
+        (
+            "other/d/image.asif",
+            &[(200, 240), (300, 330), (70, 100), (600, 620)],
+        ),
+        ("other/plain.bin", &[(700, 710)]),
+    ]);
+    m.check(&[]);
+    let t = &m.tree;
+    // The estimate takes the group to share only its largest shared part.
+    assert_ne!(t.estimated_overlap(), t.overlap().0);
+    // Removing files keeps it exact.
+    let mut m = m;
+    let a = id(&m.tree, "vms/a/image.asif");
+    m.tree.remove(a);
+    m.check(&["vms/a/image.asif"]);
+    let gen1 = id(&m.tree, "golden/gen-1");
+    m.tree.remove(gen1);
+    m.check(&["vms/a/image.asif", "golden/gen-1/image.asif"]);
+}
+
+#[test]
+fn mapped_sharing_is_saved_and_loaded() {
+    let m = mapped(&[
+        ("a/x.img", &[(0, 10)]),
+        ("b/y.img", &[(0, 6), (20, 24)]),
+        ("b/z.img", &[(5, 10), (30, 31)]),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mapped.2ds");
+    assert!(store::save(&m.tree, &file, 0).unwrap().sharing);
+    let loaded = store::load(&file).unwrap();
+    assert!(loaded.clones_mapped());
+    assert_eq!(loaded.overlap(), m.tree.overlap());
+    assert_eq!(loaded.overlap(), (11 * MB, false));
+    let b = |t: &Tree| t.overlap_below(id(t, "b"));
+    assert_eq!(b(&loaded), b(&m.tree));
+    let m = Mapped {
+        tree: loaded,
+        blocks: m.blocks,
+    };
+    m.check(&[]);
+}
+
+#[test]
+fn files_that_could_not_be_mapped_are_estimated() {
+    // Two changed clones of a golden image; one could not be opened.
+    let tree = tree_of(&[
+        ("golden/image.asif", 64 * MB),
+        ("vms/a/image.asif", 64 * MB),
+        ("vms/b/image.asif", 64 * MB),
+    ]);
+    let (g, a, b) = (
+        id(&tree, "golden/image.asif"),
+        id(&tree, "vms/a/image.asif"),
+        id(&tree, "vms/b/image.asif"),
+    );
+    let map: IdMap<CloneInfo> = [
+        (g, info(60 * MB, CloneMark::None, 1, 64 * MB, false)),
+        (a, info(50 * MB, CloneMark::None, 2, 64 * MB, false)),
+        (b, info(40 * MB, CloneMark::None, 3, 64 * MB, false)),
+    ]
+    .into_iter()
+    .collect();
+    let sharing = Sharing {
+        sets: vec![sharing::SharedSet {
+            members: vec![g, a].into_boxed_slice(),
+            bytes: 50 * MB,
+        }],
+        failed: vec![b],
+        ..Default::default()
+    };
+    let tree = tree.with_clone_data(map, Some(sharing));
+    // Mapped: 50 MB counted twice; b's 40 MB taken as counted twice too.
+    assert_eq!(tree.overlap(), (90 * MB, true));
+    assert_eq!(tree.overlap_below(id(&tree, "vms")), 0);
+}
+
+#[test]
+fn folder_rows_count_clones_once() {
+    let m = mapped(&[
+        ("users/a/x.img", &[(0, 10)]),
+        ("users/b/y.img", &[(0, 10)]),
+        ("users/b/z.img", &[(0, 8), (50, 52)]),
+        ("tmp/w.img", &[(0, 3)]),
+    ]);
+    let t = &m.tree;
+    let root = t.view(0, 2, 0.0).unwrap();
+    // Counted once: 10 + 2 MB in all.
+    assert_eq!(root.size, 12 * MB);
+    assert_eq!(root.allocated, Some(33 * MB));
+    let users = &root.children[0];
+    assert_eq!(users.name, "users");
+    assert_eq!(users.size, 12 * MB);
+    assert_eq!(users.allocated, Some(30 * MB));
+    // Files keep their own size.
+    let b = t.list_children(id(t, "users/b"), 10);
+    assert_eq!(b[0].size, 10 * MB);
+    assert_eq!(b[1].size, 10 * MB);
+    // The folder itself, in its parent's list and in search results.
+    let listed = t.list_children(id(t, "users"), 10);
+    let row = listed.iter().find(|v| v.name == "b").unwrap();
+    assert_eq!(row.size, 12 * MB);
+    assert_eq!(t.search(0, "users", 5)[0].size, 12 * MB);
+}
+
 fn rel(t: &Tree, id: NodeId) -> String {
     t.path_of(id)
         .strip_prefix("/scan")
@@ -504,5 +757,71 @@ mod apfs {
         );
         // The live byte count leaves shared bytes out.
         assert!(progress.bytes.load(Ordering::Relaxed) <= tree.counted_once(0));
+    }
+
+    /// Overwrites `mb` megabytes at megabyte `at` of a file with `byte`.
+    fn rewrite(path: &Path, at: u64, mb: u64, byte: u8) {
+        let mut f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(at * MB)).unwrap();
+        f.write_all(&vec![byte; (mb * MB) as usize]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn real_clone_generations_are_counted_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in ["golden", "gen", "vm"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let p = |name: &str| root.join(name);
+        let data: Vec<u8> = (0..8 * MB).map(|i| (i * 13 % 241) as u8 + 1).collect();
+        fs::write(p("golden/golden.img"), &data).unwrap();
+        fs::File::open(p("golden/golden.img"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        // golden: G0..G7. gen2: N0 N1 G2..G7. gen3: N0 N1 M2 G3..G7.
+        // a: a clone of gen3 with its last MB rewritten. b: a clone of gen2.
+        if !clone(&p("golden/golden.img"), &p("gen/gen2.img")) {
+            eprintln!("cp -c failed, skipped");
+            return;
+        }
+        rewrite(&p("gen/gen2.img"), 0, 2, 0xA1);
+        assert!(clone(&p("gen/gen2.img"), &p("gen/gen3.img")));
+        rewrite(&p("gen/gen3.img"), 2, 1, 0xB2);
+        assert!(clone(&p("gen/gen3.img"), &p("vm/a.img")));
+        rewrite(&p("vm/a.img"), 7, 1, 0xC3);
+        assert!(clone(&p("gen/gen2.img"), &p("vm/b.img")));
+
+        let tree = scan_dir(&root, None);
+        if tree.clone_entries().is_empty() {
+            eprintln!("no clone information here (not APFS?), skipped");
+            return;
+        }
+        assert!(tree.clones_mapped());
+        let find = |d: &str| tree.find_path(&root.join(d)).unwrap();
+        assert_eq!(tree.stats().size, 40 * MB, "five files of 8 MB");
+        assert_eq!(tree.overlap(), (28 * MB, false));
+        // G0..G7, N0 N1, M2 and a's last MB.
+        assert_eq!(tree.counted_once(0), 12 * MB);
+        assert_eq!(tree.counted_once(find("golden")), 8 * MB);
+        assert_eq!(tree.counted_once(find("gen")), 9 * MB);
+        assert_eq!(tree.counted_once(find("vm")), 10 * MB);
+        // The estimate gets this wrong.
+        assert_ne!(tree.estimated_overlap(), 28 * MB);
+        // Removing the vm folder frees only a's own last MB.
+        assert_eq!(tree.reclaimable(find("vm")), MB);
+
+        // Saving and loading keeps it exact.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("scan.2ds");
+        store::save(&tree, &file, 0).unwrap();
+        let loaded = store::load(&file).unwrap();
+        assert_eq!(loaded.overlap(), tree.overlap());
+        assert_eq!(
+            loaded.counted_once(loaded.find_path(&root.join("vm")).unwrap()),
+            10 * MB
+        );
     }
 }
