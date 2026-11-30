@@ -254,6 +254,25 @@ The estimate was 14.6 GB too high on this disk, not hundreds. The large hidden s
 seen in the app came from a scan that read less: 6.9M files and 1,151.8 GB
 allocated, against 7.1M files and 1,339.0 GB here.
 
+## Fair shares
+
+Sizes in the app split every shared piece of disk equally among the k files
+that use it, so a folder's rows add up to the folder (`Tree::fair_size`).
+The shares are worked out from the saved sharing sets whenever the overlap
+is, so nothing new is saved. Same saved scan of `/` as above (8.3M nodes,
+`bench store --runs 5`, two interleaved rounds per build, load average
+around 9 from other work):
+
+| | Before | After |
+|---|---|---|
+| Loading the saved scan | 1140 / 1145 ms | 1241 / 1255 ms |
+| Removing the largest clone (works the overlap and shares out again) | 473 / 473 ms | 591 / 661 ms |
+
+On that scan, all 1.24M folders add up exactly to their children and the
+root equals the total counted once (789.1 GB). Adding up the categories of
+the root takes 180 ms; what 20 large clones free together takes 400 ms (it
+walks every file with clone information).
+
 ## Tried and dropped
 
 | Idea | Result |

@@ -13,12 +13,17 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
   bestand op de schijf staan en telt het elk blok één keer, zodat VM-schijfkopieën die gekloond zijn van een
   basiskopie die zelf uit oudere generaties is opgebouwd, juist optellen. Dat duurt een paar seconden aan het eind
   van een scan ("Gedeelde ruimte van klonen meten"). Alleen bestanden die het niet kan openen krijgen nog een
-  schatting op bestandslengte of naam, gemarkeerd met ~. Mapgroottes in de lijst, de stukken van de grafiek,
-  zoekresultaten en de CSV-export tellen klonen ook één keer, zodat een map niet meer groter lijkt dan de schijf;
-  de tooltip geeft nog de grootte met elke kloon volledig meegeteld. De tooltip van de gebruiksbalk toont
-  hoeveel er meer dan eens geteld was. Tooltips, lijstregels, de verzamelbak en de bevestiging voor de prullenmand
-  vertellen hoeveel er gedeeld wordt en hoeveel het verplaatsen echt vrijmaakt. Dubbele bestanden toont geen klonen
-  meer die al hun ruimte delen, en de CSV-export heeft achteraan een nieuwe kolom "Frees (bytes)".
+  schatting op bestandslengte of naam, gemarkeerd met ~. Blokken die meerdere bestanden delen, worden gelijk over
+  die bestanden verdeeld: drie VM-schijfkopieën gekloond van een basiskopie van 12 GB nemen er elk 4 GB van. Zo
+  tellen de regels van een map altijd op tot de map, komen de percentages op 100% en passen de stukken van de
+  grafiek bij de getallen, tot aan het scantotaal. Die grootte staat overal: in de lijst, de grafiek,
+  zoekresultaten, Bestandstypen, Veranderingen, de verzamelbak en de CSV-export. De tooltip geeft het eerlijke deel van een
+  item, wat het verplaatsen naar de prullenmand vrijmaakt, en de grootte met gedeelde blokken volledig meegeteld.
+  De tooltip van de gebruiksbalk toont hoeveel er meer dan eens geteld was. Tooltips, lijstregels, de verzamelbak
+  en de bevestiging voor de prullenmand vertellen hoeveel het verplaatsen echt vrijmaakt. Verzamel je meerdere
+  klonen van één kopie, dan telt de verzamelbak de blokken die alleen zij gebruiken één keer als vrijgemaakt.
+  Dubbele bestanden toont geen klonen meer die al hun ruimte delen, en de CSV-export heeft achteraan twee nieuwe
+  kolommen, "Frees (bytes)" en "Full size (bytes)".
 - **Veel snellere herscans op macOS.** macOS houdt bij welke mappen veranderen (FSEvents). Een herscan vraagt
   nu wat er sinds de vorige scan veranderd is, leest alleen die mappen en neemt de rest over zonder de schijf aan
   te raken. De statusbalk meldt dat ("120 gewijzigde mappen bijgewerkt in 0,4 s"). Is dat logboek niet

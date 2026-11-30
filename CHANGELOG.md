@@ -13,13 +13,16 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   For clones that were changed, 2DriveScan asks macOS where each file's blocks are on the disk and counts every
   block once, so VM images cloned from a golden image that was itself rebuilt from older generations add up
   correctly. This takes a few seconds at the end of a scan ("Measuring the space clones share"). Only files it
-  cannot open fall back to an estimate by file length or name, marked with ~. Folder sizes in the list, the chart
-  slices, search results and the CSV export count clones once too, so a folder no longer looks bigger than the
-  disk; the tooltip still gives the size with every clone counted in full. The usage tooltip lists how much was
-  counted more than once.
-  Tooltips, list rows, the Collector and the Trash confirmation say how much is shared and how much moving an item
-  to the Trash really frees. Duplicates no longer lists clones that share all their space, and the CSV export has a
-  new "Frees (bytes)" column at the end.
+  cannot open fall back to an estimate by file length or name, marked with ~. Blocks that several files share are
+  split equally among them: three VM images cloned from a 12 GB golden image each take 4 GB of it. So the rows of a
+  folder always add up to the folder, percentages add up to 100% and the chart slices match the numbers, up to the
+  scan total. This size is used everywhere: list rows, the chart, search results, File types, Changes, the Collector
+  and the CSV export. The tooltip gives an item's fair share, what moving it to the Trash frees, and its size with
+  shared blocks counted in full. The usage tooltip lists how much was counted more than once.
+  Tooltips, list rows, the Collector and the Trash confirmation say how much moving an item to the Trash really
+  frees. Collect several clones of one image and the Collector counts the blocks only they use as freed, once.
+  Duplicates no longer lists clones that share all their space, and the CSV export has two new columns at the end,
+  "Frees (bytes)" and "Full size (bytes)".
 - **Much faster rescans on macOS.** macOS keeps a log of which folders change (FSEvents). A rescan now asks it
   what changed since the last scan, reads only those folders and takes the rest over without touching the disk.
   The status bar says so ("updated 120 changed folders in 0.4 s"). When the log can't be trusted (events were
