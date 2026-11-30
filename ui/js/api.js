@@ -43,6 +43,7 @@ export const api = {
   typeTotals: (id) => invoke('type_totals', { id }),
   nodePath: (id) => invoke('node_path', { id }),
   resolveItems: (ids) => invoke('resolve_items', { ids }),
+  freesTogether: (ids) => invoke('frees_together', { ids }),
   revealNode: (id) => invoke('reveal_node', { id }),
   openNode: (id) => invoke('open_node', { id }),
   openExternal: (url) => invoke('open_external', { url }),

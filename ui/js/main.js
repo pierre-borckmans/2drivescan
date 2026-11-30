@@ -42,6 +42,9 @@ const state = {
   resultToken: 0,
   query: '',
   collector: new Map(),
+  // What the Collector's items free together (frees_together), when more
+  // than one; null: add up what each frees.
+  collectorFrees: null,
   rows: new Map(),
   saved: new Map(),
   navToken: 0,
@@ -89,6 +92,19 @@ function displayName(node) {
  * shared with clones elsewhere.
  */
 function cloneNote(item) {
+  // The size is a fair share: blocks shared with clones split equally
+  // among the files that use them (Tree::fair_size).
+  if (item.fair) {
+    const lines = [];
+    if (item.clone_of) lines.push(t('fair_clone_of', { name: item.clone_of }));
+    else if (item.clones > 0) lines.push(t(item.clones === 1 ? 'fair_clones_one' : 'fair_clones', { n: count(item.clones) }));
+    const parts = [t('fair_share', { size: bytes(item.size) })];
+    // The scan root cannot go to the Trash.
+    if (item.frees != null && item.id !== state.rootId) parts.push(t('fair_frees', { size: bytes(item.frees) }));
+    if (item.allocated != null) parts.push(t('fair_full', { size: bytes(item.allocated) }));
+    lines.push(`${parts.join(' · ')}.`, t('fair_explain'));
+    return lines.join(' ');
+  }
   if (item.clone_of) return t('clone_of', { name: item.clone_of });
   if (item.clones > 0) return t(item.clones === 1 ? 'clone_has_one' : 'clone_has', { n: count(item.clones) });
   const lines = [];
@@ -524,6 +540,7 @@ function onDone(d, opened = false) {
   state.resultToken++;
   state.rootId = d.stats.root_id;
   state.collector.clear();
+  state.collectorFrees = null;
   state.query = '';
   state.compare = null;
   state.compareLoading = null;
@@ -1154,7 +1171,7 @@ function rowHtml(item, { total, sub = null, showPct = true, meta = null, pct = n
       <div class="glyph${item.kind === 'group' ? ' group' : ''}" style="background:${color}">${icon(glyphIcon)}</div>
       <div class="label">
         <div class="name" title="${esc(displayName(item))}">${esc(displayName(item))}${item.locked ? `<span class="locked-badge" title="${esc(t('locked_item'))}">${icon('lock')}</span>` : ''}${
-          item.kind !== 'dir' && (item.shared > 0 || item.clone_of || item.clones > 0) ? `<span class="locked-badge clone-badge" title="${esc(cloneNote(item))}">${icon('copy')}</span>` : ''
+          item.kind !== 'dir' && (item.shared > 0 || item.clone_of || item.clones > 0 || item.fair) ? `<span class="locked-badge clone-badge" title="${esc(cloneNote(item))}">${icon('copy')}</span>` : ''
         }</div>
         ${sub ? `<div class="sub" title="${esc(sub)}">${esc(sub)}</div>` : ''}
       </div>
@@ -1487,11 +1504,14 @@ function typesHtml(tt) {
       </div>`,
     )
     .join('');
-  // Category totals count clones at their full size; the note gives the
-  // total with clones counted once.
-  const note = tt.overlap > 0
-    ? `<div class="types-note">${icon('copy')} ${esc(t('types_overlap', { size: `${tt.overlap_estimated ? '~' : ''}${bytes(tt.overlap)}`, total: bytes(Math.max(0, tt.total - tt.overlap)) }))}</div>`
-    : '';
+  // Category totals split blocks shared by clones fairly, so they add up
+  // to the folder; scans that did not map clones' blocks count them in
+  // full, and the note gives the total with clones counted once.
+  const note = tt.fair
+    ? tt.allocated > tt.total ? `<div class="types-note">${icon('copy')} ${esc(t('types_fair', { allocated: bytes(tt.allocated) }))}</div>` : ''
+    : tt.overlap > 0
+      ? `<div class="types-note">${icon('copy')} ${esc(t('types_overlap', { size: `${tt.overlap_estimated ? '~' : ''}${bytes(tt.overlap)}`, total: bytes(Math.max(0, tt.total - tt.overlap)) }))}</div>`
+      : '';
   return `<div class="types-bar">${bar}</div>${rows}${note}`;
 }
 
@@ -1750,6 +1770,7 @@ function removeFromCollector(id) {
 
 async function resolveCollector() {
   const ids = [...state.collector.keys()];
+  state.collectorFrees = null;
   if (ids.length) {
     try {
       const resolved = await api.resolveItems(ids);
@@ -1758,6 +1779,9 @@ async function resolveCollector() {
       const locked = resolved.filter((r) => r.locked);
       for (const r of resolved) if (!r.locked) next.set(r.id, r);
       state.collector = next;
+      // Clones that share blocks only with each other free them together.
+      const live = resolved.filter((r) => !r.locked && !r.covered);
+      if (live.length > 1) state.collectorFrees = await api.freesTogether(live.map((r) => r.id));
       if (locked.length === 1) toast(t('locked_toast', { name: locked[0].name }));
       else if (locked.length > 1) toast(t('locked_many', { n: count(locked.length) }));
     } catch {
@@ -1776,6 +1800,7 @@ function collectorTotal() {
 
 /** What moving the Collector to the Trash frees: less than its size for clones. */
 function collectorFrees() {
+  if (state.collectorFrees != null) return state.collectorFrees;
   let frees = 0;
   for (const it of state.collector.values()) if (!it.covered) frees += it.reclaimable ?? it.size;
   return frees;

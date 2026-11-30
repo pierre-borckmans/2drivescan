@@ -25,9 +25,9 @@ function layout(root) {
     (byDepth[depth] ||= []).push(arc);
     const kids = node.children;
     if (kids && kids.length) {
-      // Folders count APFS clones once. Children that share clones with
-      // each other add up to more than their parent: they are then scaled
-      // to fit it.
+      // Children add up to their parent (blocks that clones share are split
+      // fairly among them). Guard against rounding, and against scans that
+      // did not map clones' blocks, whose children can add up to more.
       const total = Math.max(node.size, kids.reduce((sum, c) => sum + c.size, 0)) || 1;
       const span = x1 - x0;
       let x = x0;

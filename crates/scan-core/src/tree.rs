@@ -1394,7 +1394,7 @@ impl Tree {
             Some(CloneMark::Copies(c)) => v.clones = c as u64,
             _ => {}
         }
-        if v.shared > 0 || v.clones > 0 || self.overlap_below(id) > 0 {
+        if v.shared > 0 || v.clones > 0 || self.overlap_below(id) > 0 || self.is_fair_share(id) {
             v.frees = Some(self.reclaimable(id));
         }
         v

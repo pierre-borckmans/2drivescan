@@ -212,12 +212,21 @@ function makeTree(seed = 7) {
   const vms = mkdirs(`${home}/Virtual Machines`);
   const ubuntu = 16 * GB;
   const golden = cloned(vms, 'Ubuntu 24.04.img', ubuntu, { shared: ubuntu, cid: 501, len: ubuntu, all: true, copies: 2 });
-  cloned(vms, 'Ubuntu 24.04 copy.img', 0, { shared: 0, cid: 501, len: ubuntu, all: true, of: golden.id });
-  cloned(vms, 'Ubuntu test.img', 0, { shared: 0, cid: 501, len: ubuntu, all: true, of: golden.id });
-  cloned(byPath(`${home}/Desktop`), 'Ubuntu 24.04 backup.img', ubuntu, { shared: ubuntu, cid: 501, len: ubuntu, all: true });
-  [['Windows 11 dev.img', 20], ['Windows 11 test.img', 18], ['Windows 11 clean.img', 21]].forEach(([name, shared], i) =>
+  const copy = cloned(vms, 'Ubuntu 24.04 copy.img', 0, { shared: 0, cid: 501, len: ubuntu, all: true, of: golden.id });
+  const test = cloned(vms, 'Ubuntu test.img', 0, { shared: 0, cid: 501, len: ubuntu, all: true, of: golden.id });
+  const backup = cloned(byPath(`${home}/Desktop`), 'Ubuntu 24.04 backup.img', ubuntu, { shared: ubuntu, cid: 501, len: ubuntu, all: true });
+  const [dev, wtest, clean] = [['Windows 11 dev.img', 20], ['Windows 11 test.img', 18], ['Windows 11 clean.img', 21]].map(([name, shared], i) =>
     cloned(vms, name, 24 * GB, { shared: shared * GB, cid: 600 + i, len: 24 * GB, all: false }),
   );
+  // Where they share blocks, as the app finds by mapping them: the Ubuntu
+  // clones all use the same blocks; the Windows images share 18 GB of the
+  // image they came from, dev and clean 2 GB more. Clean shares its last
+  // 1 GB with a file outside the scan.
+  nodes.pieces = [
+    { users: [golden.id, copy.id, test.id, backup.id], len: ubuntu },
+    { users: [dev.id, wtest.id, clean.id], len: 18 * GB },
+    { users: [dev.id, clean.id], len: 2 * GB },
+  ];
 
   // Aggregate sizes bottom-up and sort children.
   const finalize = (id) => {
@@ -266,19 +275,29 @@ function makeTree(seed = 7) {
     return n.prev ?? 0;
   };
   before(0);
-  // Compare sizes with clones counted once, as the app does.
-  for (const n of nodes) if (n.kind === 'dir' && n.prev != null) n.prev -= n.overlap || 0;
+  // Compare sizes as shown (shared blocks split fairly), as the app does.
+  for (const n of nodes) {
+    if (n.clone) n.prev = fairOf(n);
+    else if (n.kind === 'dir' && n.prev != null) n.prev -= n.cut || 0;
+  }
   return nodes;
 }
 
-// Like Tree::with_clones / compute_overlap in crates/scan-core/src/tree.rs:
-// shared bytes per folder, and clone bytes counted more than once,
-// attributed to the deepest folder holding each group of clones. The app maps
-// where changed clones share blocks and counts them exactly; the demo's
-// changed clones all come from one image, which the grouping below models.
+// Tree::fair_size: blocks that clones share split equally among the files
+// that use them; a folder takes the sum of its children.
+const fairOf = (n) => Math.max(0, n.size - (n.cut || 0));
+
+// Like Tree::with_clone_data / exact_overlap in crates/scan-core/src/tree.rs:
+// shared bytes per folder; clone bytes counted more than once, attributed to
+// the folders where the files that share them meet; and fair shares (`cut`:
+// size minus fair share, per file and summed per folder). Exact clones next to
+// their original (`of`) count only their private bytes but share fairly.
 function computeClones(nodes, rootId) {
-  const live = nodes.filter((n) => !n.removed);
-  for (const n of live) if (n.kind === 'dir') n.shared = n.overlap = n.contained = 0;
+  for (const n of nodes) {
+    n.cut = 0;
+    n.fairShare = false;
+    if (n.kind === 'dir') n.shared = n.overlap = n.contained = 0;
+  }
   const up = (id, fn) => {
     for (let a = id; a != null && a >= 0; a = nodes[a].parent) fn(nodes[a]);
   };
@@ -294,68 +313,44 @@ function computeClones(nodes, rootId) {
     while (a !== b) (a = nodes[a].parent), (b = nodes[b].parent);
     return nodes[a].kind === 'dir' ? a : nodes[a].parent;
   };
-  const exact = new Map();
-  const pool = [];
-  let sharedTotal = 0;
-  for (const n of live) {
+  for (const n of nodes) {
     const c = n.clone;
-    if (!c) continue;
+    if (!c || n.removed) continue;
     n.shared = c.shared;
     if (c.shared > 0) up(n.parent, (a) => (a.shared += c.shared));
-    if (c.of != null) continue;
-    if (c.all) {
-      const g = exact.get(c.cid) || { sum: 0, max: 0, shared: 0, count: 0, len: c.len, lca: n.id, name: n.name };
-      if (n.size > g.max) g.name = n.name;
-      g.sum += n.size;
-      g.max = Math.max(g.max, n.size);
-      g.shared += c.shared;
-      g.count++;
-      g.lca = common(g.lca, n.id);
-      exact.set(c.cid, g);
-    } else if (c.shared > 0) {
-      pool.push({ len: c.len, name: n.name, shared: c.shared, node: n.id, exact: false, contained: c.shared });
-      sharedTotal += c.shared;
-    }
   }
-  const parts = [];
-  for (const g of exact.values()) {
-    sharedTotal += g.sum;
-    if (g.count > 1) parts.push({ folder: g.lca, overlap: g.sum - g.max, contained: g.shared, estimated: false });
-    pool.push({ len: g.len, name: g.name, shared: g.max, node: g.lca, exact: true, contained: g.count > 1 ? 0 : g.shared });
-  }
-  // Changed clones grouped by length or by name (small files left out).
-  const big = pool.filter((p) => p.len >= 1024 * 1024);
-  const root = big.map((_, i) => i);
-  const find = (i) => (root[i] === i ? i : (root[i] = find(root[i])));
-  const firstBy = new Map();
-  big.forEach((p, i) => {
-    for (const key of [`l${p.len}`, `n${p.name}`]) {
-      if (firstBy.has(key)) root[find(i)] = find(firstBy.get(key));
-      else firstBy.set(key, i);
-    }
-  });
-  const groups = new Map();
-  big.forEach((p, i) => groups.set(find(i), [...(groups.get(find(i)) || []), p]));
-  for (const group of groups.values()) {
-    if (!group.some((p) => !p.exact)) continue;
-    const biggest = group.filter((p) => p.exact).sort((a, b) => b.shared - a.shared)[0];
-    const members = group.filter((p) => !p.exact).concat(biggest ? [biggest] : []);
-    const sum = members.reduce((s, p) => s + p.shared, 0);
-    const max = Math.max(...members.map((p) => p.shared));
-    if (members.length > 1 && sum > max) {
-      parts.push({ folder: members.map((p) => p.node).reduce(common), overlap: sum - max, contained: members.reduce((s, p) => s + p.contained, 0), estimated: true });
-    }
-  }
-  const raw = parts.reduce((s, p) => s + p.overlap, 0);
-  const total = Math.min(raw, sharedTotal);
-  for (const p of parts) {
-    const bytes = raw ? (p.overlap * total) / raw : 0;
-    if (!bytes) continue;
-    up(p.folder, (a) => {
-      a.overlap += bytes;
-      a.contained += p.contained;
+  for (const piece of nodes.pieces || []) {
+    const users = piece.users.filter((u) => !nodes[u].removed);
+    const counted = users.filter((u) => nodes[u].clone?.of == null);
+    if (users.length < 2 || !counted.length) continue;
+    // Counted more than once: once more where each counted file meets the
+    // ones before it (Tree::attribute).
+    const lca = counted.map((u) => nodes[u].parent).reduce(common);
+    const seen = new Set();
+    counted.forEach((u, i) => {
+      let cur = nodes[u].parent;
+      while (!seen.has(cur) && cur !== lca) {
+        seen.add(cur);
+        cur = nodes[cur].parent;
+      }
+      seen.add(cur);
+      if (i > 0) up(cur, (a) => (a.overlap += piece.len));
     });
+    up(lca, (a) => (a.contained += piece.len));
+    // Fair shares.
+    const share = piece.len / users.length;
+    for (const u of users) {
+      const cut = counted.includes(u) ? piece.len - share : -share;
+      nodes[u].cut += cut;
+      nodes[u].fairShare = true;
+      up(nodes[u].parent, (a) => {
+        a.cut += cut;
+        a.fairShare = true;
+      });
+    }
   }
+  // What a folder frees includes the overlap below it (Tree::exact_overlap).
+  for (const n of nodes) if (n.kind === 'dir') n.contained += n.overlap;
   // The app maps the blocks of changed clones, so its overlap is exact.
   nodes[rootId].overlapEstimated = false;
 }
@@ -375,7 +370,7 @@ export function createMock() {
 
   let comparing = false;
   const PREVIOUS_MS = Date.now() - 6 * 86_400_000 - 3 * 3_600_000;
-  const delta = (n) => (n.kind === 'hidden' ? null : n.size - (n.id === rootId ? hiddenBytes : 0) - (n.overlap || 0) - (n.prev ?? 0));
+  const delta = (n) => (n.kind === 'hidden' ? null : fairOf(n) - (n.id === rootId ? hiddenBytes : 0) - (n.prev ?? 0));
   const annotate = (v, n) => {
     if (!comparing || n.kind === 'hidden') return v;
     v.delta = delta(n);
@@ -396,24 +391,48 @@ export function createMock() {
   };
   const lockedNode = (id) => nodes[id].kind !== 'hidden' && isLocked(pathOf(id));
 
-  // Folders count clones once (Tree::counted_once); files keep their size.
-  const once = (n) => (n.kind === 'dir' ? Math.max(0, n.size - (n.overlap || 0)) : n.size);
-  const bySize = (ids) => (ids.some((c) => nodes[c].overlap > 0) ? [...ids].sort((a, b) => once(nodes[b]) - once(nodes[a])) : ids);
+  // Sizes as shown: blocks that clones share split fairly (Tree::fair_size).
+  const once = (n) => Math.round(fairOf(n));
+  const bySize = (ids) => (ids.some((c) => nodes[c].fairShare) ? [...ids].sort((a, b) => once(nodes[b]) - once(nodes[a])) : ids);
 
   // Clone fields, as Tree::clone_view sends them.
   const reclaimable = (n) => {
     if (n.kind === 'hidden') return 0;
     if (n.clone?.copies > 0) return 0;
-    if (n.kind === 'dir' && n.overlap > 0) return Math.min(n.size, Math.max(0, n.size + n.contained - n.shared - n.overlap));
+    if (n.kind === 'dir') return Math.min(n.size, Math.max(0, n.size + (n.contained || 0) - (n.shared || 0) - (n.overlap || 0)));
     return Math.max(0, n.size - (n.shared || 0));
   };
+  // Tree::reclaimable_together: blocks only the given items use, once.
+  const reclaimableTogether = (ids) => {
+    const set = new Set(ids.filter((id) => live(id) && nodes[id].kind !== 'hidden'));
+    const sel = [...set].filter((id) => !ancestors(id).slice(0, -1).some((a) => set.has(a)));
+    if (sel.length < 2) return sel.reduce((sum, id) => sum + reclaimable(nodes[id]), 0);
+    const inside = (id) => ancestors(id).some((a) => sel.includes(a));
+    let freed = sel.reduce((sum, id) => sum + nodes[id].size, 0);
+    const size = freed;
+    for (const n of nodes) {
+      if (!n.clone || n.removed || !inside(n.id)) continue;
+      freed -= n.clone.of != null ? 0 : n.clone.copies > 0 ? n.size : n.clone.shared;
+    }
+    for (const piece of nodes.pieces || []) {
+      const users = piece.users.filter(live);
+      if (users.length > 1 && users.every(inside)) freed += piece.len;
+    }
+    return Math.round(Math.min(size, Math.max(0, freed)));
+  };
+  // With every clone counted in full (Tree::full_size).
+  const fullOf = (n) => (n.clone?.of != null && live(n.clone.of) ? Math.max(n.size, nodes[n.clone.of].size) : n.size);
   const cloneFields = (n) => {
     const out = {};
     if (n.shared > 0) out.shared = n.shared;
     if (n.clone?.of != null && live(n.clone.of)) out.clone_of = nodes[n.clone.of].name;
     if (n.clone?.copies > 0) out.clones = n.clone.copies;
     if (n.kind === 'dir' && n.overlap > 0) out.overlap = Math.round(n.overlap);
-    if (out.shared || out.clones || out.overlap) out.frees = Math.round(reclaimable(n));
+    if (out.shared || out.clones || out.overlap || n.fairShare) out.frees = Math.round(reclaimable(n));
+    if (n.fairShare && Math.round(fullOf(n)) !== once(n)) {
+      out.allocated = Math.round(fullOf(n));
+      out.fair = true;
+    }
     return out;
   };
 
@@ -424,7 +443,6 @@ export function createMock() {
         id: n.id,
         name: id === rootId ? rootPath : n.name,
         size: once(n),
-        ...(n.kind === 'dir' && n.overlap > 0 ? { allocated: n.size } : {}),
         items: n.items,
         kind: kindOf(n),
         cat: n.cat,
@@ -728,7 +746,7 @@ export function createMock() {
       const files = [];
       const before = olderThanDays ? Date.now() - olderThanDays * 86_400_000 : null;
       descendants(id, (n) => n.kind === 'file' && (!before || (n.mtime && n.mtime < before)) && files.push(n));
-      return files.sort((a, b) => b.size - a.size).slice(0, limit).map((n) => hit(id, n));
+      return files.sort((a, b) => once(b) - once(a)).slice(0, limit).map((n) => hit(id, n));
     },
     search: ({ id, query, limit }) => {
       const q = query.trim().toLowerCase();
@@ -741,7 +759,18 @@ export function createMock() {
       const n = nodes[id];
       const cats = n.cats ? [...n.cats] : new Array(8).fill(0);
       if (!n.cats && n.kind !== 'hidden') cats[n.cat] = n.size;
-      return { cats, hidden: id === rootId ? hiddenBytes : 0, total: n.size, overlap: Math.round(n.overlap || 0), overlap_estimated: !!nodes[0].overlapEstimated };
+      // Category totals split shared blocks fairly too.
+      if (n.kind === 'dir') descendants(id, (c) => c.kind !== 'dir' && c.cut && (cats[c.cat] -= c.cut));
+      else if (n.cut) cats[n.cat] -= n.cut;
+      return {
+        cats: cats.map((v) => Math.max(0, Math.round(v))),
+        hidden: id === rootId ? hiddenBytes : 0,
+        total: once(n),
+        overlap: Math.round(n.overlap || 0),
+        overlap_estimated: !!nodes[0].overlapEstimated,
+        ...(n.fairShare ? { fair: true } : {}),
+        allocated: n.size,
+      };
     },
     node_path: ({ id }) => pathOf(id),
     resolve_items: ({ ids }) => {
@@ -752,6 +781,7 @@ export function createMock() {
         return { id, name: n.name, size: once(n), kind: n.kind, cat: n.cat, path: pathOf(id), covered, ...(lockedNode(id) ? { locked: true } : {}), ...(n.shared > 0 ? { shared: n.shared } : {}), reclaimable: Math.round(reclaimable(n)) };
       });
     },
+    frees_together: ({ ids }) => reclaimableTogether(ids),
     load_comparison: () => {
       if (rootPath !== '/' || !nodes) return null;
       comparing = true;
@@ -815,7 +845,7 @@ export function createMock() {
         const kids = file ? [] : n.children.filter((c) => !nodes[c].removed);
         info = info || command != null;
         dev = dev || command != null;
-        out.push({ ...base, key, focus: file ? n.parent : id, path: pathOf(id), size: n.size, count: file ? 1 : kids.length, ids: info ? [] : kids, info, command, dev });
+        out.push({ ...base, key, focus: file ? n.parent : id, path: pathOf(id), size: once(n), count: file ? 1 : kids.length, ids: info ? [] : kids, info, command, dev });
       };
       place('caches', 'Library/Caches');
       place('ios_backups', 'Library/Application Support/MobileSync/Backup');
@@ -844,7 +874,7 @@ export function createMock() {
       };
       const folders = (key, match) => {
         const found = outermost(match);
-        if (found.length) out.push({ ...base, key, focus: null, path: null, size: found.reduce((s, n) => s + n.size, 0), count: found.length, ids: found.map((n) => n.id), info: false, folders: true, dev: true });
+        if (found.length) out.push({ ...base, key, focus: null, path: null, size: found.reduce((s, n) => s + once(n), 0), count: found.length, ids: found.map((n) => n.id), info: false, folders: true, dev: true });
       };
       folders('node_modules', (n) => n.name === 'node_modules');
       folders('cargo_target', (n) => n.name === 'target' && holds(nodes[n.parent], 'Cargo.toml'));
@@ -854,26 +884,26 @@ export function createMock() {
         const cutoff = Date.now() - 90 * 86_400_000;
         const old = [];
         descendants(dl, (n) => n.kind === 'file' && n.mtime && n.mtime < cutoff && old.push(n));
-        old.sort((a, b) => b.size - a.size);
-        if (old.length) out.push({ ...base, key: 'old_downloads', focus: dl, path: pathOf(dl), size: old.reduce((s, n) => s + n.size, 0), count: old.length, ids: old.map((n) => n.id), truncated: false, info: false });
+        old.sort((a, b) => once(b) - once(a));
+        if (old.length) out.push({ ...base, key: 'old_downloads', focus: dl, path: pathOf(dl), size: old.reduce((s, n) => s + once(n), 0), count: old.length, ids: old.map((n) => n.id), truncated: false, info: false });
       }
       // What removing it frees, when clones make that less than its size.
       for (const s of out) {
         const ids = s.ids.length ? s.ids : s.path ? [findPath(s.path)].filter((x) => x != null) : [];
         // Items beyond the ones listed (and folders' own size) count fully.
-        const frees = ids.reduce((sum, i) => sum + reclaimable(nodes[i]) - nodes[i].size, s.size);
+        const frees = reclaimableTogether(ids) + s.size - ids.reduce((sum, i) => sum + once(nodes[i]), 0);
         if (ids.length && frees < s.size) s.reclaimable = Math.round(frees);
       }
       return out.filter((x) => x.size >= 20 * MB).sort((a, b) => b.size - a.size);
     },
     export_csv: ({ id, fileName }) => {
-      const rows = ['\ufeffPath,Type,Size (bytes),Size,Items,Modified,Frees (bytes)'];
+      const rows = ['\ufeffPath,Type,Size (bytes),Size,Items,Modified,Frees (bytes),Full size (bytes)'];
       const q = (v) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
       const walk = (nid) => {
         const n = nodes[nid];
         if (n.removed) return;
         const date = n.mtime ? new Date(n.mtime).toISOString().slice(0, 10) : '';
-        rows.push([q(pathOf(nid)), n.kind === 'dir' ? 'folder' : n.kind, Math.round(n.size), `${(n.size / 1e9).toFixed(1)} GB`, n.items, n.kind === 'dir' ? '' : date, n.kind === 'hidden' ? '' : Math.round(reclaimable(n))].join(','));
+        rows.push([q(pathOf(nid)), n.kind === 'dir' ? 'folder' : n.kind, once(n), `${(once(n) / 1e9).toFixed(1)} GB`, n.items, n.kind === 'dir' ? '' : date, n.kind === 'hidden' ? '' : Math.round(reclaimable(n)), n.kind === 'hidden' ? '' : Math.round(fullOf(n))].join(','));
         for (const c of n.children) if (nodes[c].kind === 'dir' || nodes[c].size >= 1e6) walk(c);
       };
       walk(id);
@@ -922,17 +952,13 @@ export function createMock() {
     },
     trash_nodes: ({ ids }) => {
       const set = new Set(ids);
-      const removed = [];
-      let freed = 0;
-      for (const id of ids) {
-        if (!live(id) || ancestors(id).slice(0, -1).some((a) => set.has(a))) continue;
-        if (lockedNode(id)) continue;
-        const frees = reclaimable(nodes[id]);
-        freed += Math.min(frees, remove(id));
-        removed.push(id);
-      }
+      const todo = ids.filter((id) => live(id) && !ancestors(id).slice(0, -1).some((a) => set.has(a)) && !lockedNode(id));
+      // Blocks only these items share count once (Tree::reclaimable_together).
+      const frees = reclaimableTogether(todo);
+      let smaller = 0;
+      for (const id of todo) smaller += remove(id);
       const s = stats();
-      return { removed, failed: [], freed, stats: s };
+      return { removed: todo, failed: [], freed: Math.min(frees, smaller), stats: s };
     },
   };
 
