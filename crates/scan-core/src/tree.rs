@@ -348,6 +348,10 @@ pub struct Tree {
     excluded: Vec<PathBuf>,
     /// Where the file system's change history stood when the scan started.
     history: Option<HistoryMark>,
+    /// The scan asked every file whether it shares blocks with clones (macOS).
+    /// Folders of a scan that did not are never reused, or their clones
+    /// would stay counted at full size.
+    clone_aware: bool,
     /// Files that share blocks with other files (APFS clones). Most files do
     /// not, so this is a side map rather than a field of every node.
     clones: IdMap<CloneInfo>,
@@ -452,6 +456,7 @@ impl Tree {
             file_dates: false,
             excluded: Vec::new(),
             history: None,
+            clone_aware: false,
             clones: IdMap::default(),
             shared_dirs: IdMap::default(),
             overlap: Overlap::default(),
@@ -873,6 +878,16 @@ impl Tree {
         self.file_dates = file_dates;
         self.excluded = excluded;
         self
+    }
+
+    pub(crate) fn with_clone_aware(mut self, aware: bool) -> Self {
+        self.clone_aware = aware;
+        self
+    }
+
+    /// Whether the scan looked for APFS clones (see [`CloneInfo`]).
+    pub fn is_clone_aware(&self) -> bool {
+        self.clone_aware
     }
 
     pub(crate) fn with_history(mut self, history: Option<HistoryMark>) -> Self {

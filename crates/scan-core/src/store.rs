@@ -47,6 +47,7 @@ const OLDEST_VERSION: u16 = 1;
 const HEADER_FILE_DATES: u8 = 1;
 const HEADER_HISTORY: u8 = 2;
 const HEADER_CLONES: u8 = 4;
+const HEADER_CLONE_AWARE: u8 = 8;
 const CLONE_ALL: u8 = 0x80;
 
 const FLAG_UNREADABLE: u8 = 1;
@@ -78,6 +79,9 @@ pub struct SavedScan {
     /// The file ends with clone information.
     #[serde(skip)]
     pub clones: bool,
+    /// The scan looked for clones (files without clone information have none).
+    #[serde(skip)]
+    pub clone_aware: bool,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -190,6 +194,9 @@ fn encode_header(s: &SavedScan, version: u16) -> io::Result<Vec<u8>> {
     if s.clones {
         flags |= HEADER_CLONES;
     }
+    if s.clone_aware {
+        flags |= HEADER_CLONE_AWARE;
+    }
     h.push(flags);
     write_varint(&mut h, s.excluded.len() as u64)?;
     for e in &s.excluded {
@@ -231,12 +238,14 @@ fn decode_header(h: &[u8]) -> io::Result<SavedScan> {
         excluded: Vec::new(),
         history: None,
         clones: false,
+        clone_aware: false,
     };
     // Version 2 additions (absent in version 1 headers).
     if !r.is_empty() {
         r.read_exact(&mut flag)?;
         summary.file_dates = flag[0] & HEADER_FILE_DATES != 0;
         summary.clones = flag[0] & HEADER_CLONES != 0;
+        summary.clone_aware = flag[0] & HEADER_CLONE_AWARE != 0;
         let count = read_varint(&mut r)?;
         if count > 10_000 {
             return Err(bad("too many excluded folders"));
@@ -304,6 +313,7 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
             .collect(),
         history: tree.history().cloned().filter(|_| version >= 2),
         clones: version >= 2 && !tree.clone_entries().is_empty(),
+        clone_aware: version >= 2 && tree.is_clone_aware(),
     };
 
     if let Some(dir) = path.parent() {
@@ -638,6 +648,7 @@ pub fn load(path: &Path) -> io::Result<Tree> {
     )
     .with_meta(summary.file_dates, excluded)
     .with_history(summary.history)
+    .with_clone_aware(summary.clone_aware)
     .with_clones(clones))
 }
 

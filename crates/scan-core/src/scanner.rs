@@ -815,6 +815,7 @@ fn flatten(
     unsafe { nodes.set_len(total) };
     Tree::from_nodes(root_path, nodes, unreadable, scanned_at, finished)
         .with_meta(true, excluded)
+        .with_clone_aware(cfg!(target_os = "macos"))
         .with_clones(clones.into_iter().collect::<IdMap<CloneInfo>>())
 }
 
@@ -1045,6 +1046,8 @@ pub(crate) fn can_continue(previous: &Tree, root: &Path, opts: &ScanOptions) -> 
     previous.root_path() == root
         && !previous.is_empty()
         && previous.has_file_dates()
+        // A scan made before clones were looked for has none recorded.
+        && (previous.is_clone_aware() || !cfg!(target_os = "macos"))
         && same_paths(previous.excluded(), &opts.excluded)
 }
 

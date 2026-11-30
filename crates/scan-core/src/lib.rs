@@ -470,6 +470,41 @@ mod tests {
         assert!(again.has_file_dates());
     }
 
+    /// A scan saved before clones were looked for has none recorded; reusing
+    /// its folders would keep every clone counted at full size.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scans_that_did_not_look_for_clones_are_not_reused() {
+        use std::time::{Duration, SystemTime};
+        let dir = sample();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        for d in ["", "photos", "photos/2024", "music", "empty"] {
+            fs::File::open(dir.path().join(d))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let tree = scan_sample(&dir);
+        assert!(tree.is_clone_aware());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("scan.2ds");
+        store::save(&tree, &file, 0).unwrap();
+        assert!(store::load(&file).unwrap().is_clone_aware());
+
+        let rescan = |previous: Tree| {
+            let progress = Progress::new();
+            let opts = ScanOptions {
+                previous: Some(Arc::new(previous)),
+                ..Default::default()
+            };
+            let again = scan(dir.path(), &opts, &progress).unwrap();
+            assert!(again.is_clone_aware());
+            progress.reused.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(rescan(store::load(&file).unwrap()) > 0);
+        assert_eq!(rescan(tree.with_clone_aware(false)), 0);
+    }
+
     #[test]
     fn history_mark_is_saved_and_optional() {
         let dir = sample();
