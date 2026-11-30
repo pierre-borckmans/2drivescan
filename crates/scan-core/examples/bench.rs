@@ -347,8 +347,20 @@ fn store_bench() {
     let _ = std::fs::remove_file(&out);
     saves.sort_by(f64::total_cmp);
     loads.sort_by(f64::total_cmp);
+    // Removing a file that shares blocks works the clones' overlap out again.
+    let mut tree = tree;
+    let largest = tree.largest_files(tree.root(), 2000);
+    let clone = largest
+        .iter()
+        .find(|h| tree.clone_info(h.id).is_some())
+        .map(|h| h.id);
+    let remove_ms = clone.map_or(0.0, |id| {
+        let t = Instant::now();
+        tree.remove(id);
+        ms(t)
+    });
     println!(
-        "nodes={} save_ms={:.1} save_min={:.1} save_max={:.1} load_ms={:.1} load_min={:.1} load_max={:.1}",
+        "nodes={} save_ms={:.1} save_min={:.1} save_max={:.1} load_ms={:.1} load_min={:.1} load_max={:.1} remove_clone_ms={remove_ms:.1}",
         tree.len(),
         saves[runs / 2],
         saves[0],

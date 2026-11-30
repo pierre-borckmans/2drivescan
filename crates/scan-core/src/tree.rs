@@ -147,13 +147,18 @@ pub struct ViewNode {
     /// Node id, or -1 for an aggregated group of small items.
     pub id: i64,
     pub name: String,
-    /// Size on disk. Folders count clones once (see [`Tree::counted_once`]);
-    /// a file counts all its blocks, shared or not.
+    /// Size on disk, with blocks that clones share split fairly among them
+    /// (see [`Tree::fair_size`]).
     pub size: u64,
-    /// Folders whose clones overlap: the size with every clone counted in
-    /// full, as if each took its own space.
+    /// Items whose size splits shared blocks (or, in scans that did not map
+    /// them, folders whose clones overlap): the size with every clone counted
+    /// in full, as if each took its own space.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocated: Option<u64>,
+    /// `size` is a fair share of blocks shared with clones (see
+    /// [`Tree::fair_size`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fair: bool,
     pub items: u64,
     pub kind: &'static str,
     pub cat: u8,
@@ -200,6 +205,12 @@ pub struct ItemHit {
     pub name: String,
     /// As [`ViewNode::size`].
     pub size: u64,
+    /// As [`ViewNode::allocated`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated: Option<u64>,
+    /// As [`ViewNode::fair`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fair: bool,
     pub kind: &'static str,
     pub cat: u8,
     /// Path relative to the node that was searched.
@@ -270,10 +281,9 @@ impl Comparison {
         if node.kind == Kind::Hidden {
             return None;
         }
-        // Clones count once, so making a clone does not show as growth.
-        let now =
-            node.size
-                .saturating_sub(tree.hidden_below(id) + tree.overlap_below(id)) as i64;
+        // Sizes as shown (shared blocks split fairly), so making a clone
+        // inside a folder does not show as growth of that folder.
+        let now = tree.fair_size(id).saturating_sub(tree.hidden_below(id)) as i64;
         Some(now - self.previous(id).unwrap_or(0) as i64)
     }
 
@@ -307,7 +317,7 @@ impl Comparison {
                 (delta != 0).then(|| ChangeItem {
                     id: c,
                     name: n.name.to_string(),
-                    size: tree.counted_once(c),
+                    size: tree.fair_size(c),
                     kind: kind_str(n.kind),
                     cat: n.category as u8,
                     has_children: !n.children.is_empty(),
@@ -383,6 +393,13 @@ struct Overlap {
     /// Per folder: shared bytes of clone groups that lie entirely below it
     /// (as far as the scan can tell), so removing the folder frees them.
     contained: IdMap<u64>,
+    /// `cuts` holds fair shares: the scan mapped the clones' blocks.
+    fair: bool,
+    /// Per file that shares blocks: its size minus its fair share (negative
+    /// for an exact clone counted with its private bytes only, see
+    /// [`CloneMark::Of`]). Per folder with such files below it: the sum of
+    /// theirs. See [`Tree::fair_size`].
+    cuts: IdMap<i64>,
 }
 
 /// Exact clones with one clone id, while adding them up.
@@ -450,6 +467,8 @@ struct Part {
 #[derive(Default)]
 struct Attribution {
     overlap: IdMap<u64>,
+    /// Per file: size minus fair share (see [`Overlap::cuts`]).
+    cuts: IdMap<i64>,
     /// Bytes whose files all lie below the folder.
     inside: IdMap<u64>,
     /// Scratch: folders seen for the current set of files.
@@ -603,9 +622,77 @@ impl Tree {
         }
     }
 
-    /// The overlap from mapped blocks (see [`Tree::overlap`]).
+    /// The overlap from mapped blocks (see [`Tree::overlap`]), and every
+    /// file's fair share (see [`Tree::fair_size`]).
     fn exact_overlap(&self, sharing: &Sharing) -> Overlap {
         let mut acc = Attribution::default();
+        let copies = self.live_copies();
+        let mut users: Vec<NodeId> = Vec::new();
+        self.for_each_piece(sharing, &copies, |counted, bytes| {
+            self.attribute(counted, bytes, &mut acc);
+            split_fairly(counted, bytes, &copies, &mut users, &mut acc.cuts);
+        });
+        let estimated = self.estimate_failed(sharing, &mut acc);
+        let dirs = self.propagate(acc.overlap);
+        let mut contained = self.propagate(acc.inside);
+        for (&d, &o) in &dirs {
+            *contained.entry(d).or_default() += o;
+        }
+        Overlap {
+            total: dirs.get(&0).copied().unwrap_or(0),
+            estimated,
+            dirs,
+            contained,
+            fair: true,
+            cuts: self.propagate_cuts(acc.cuts),
+        }
+    }
+
+    /// Exact clones of a file in the same folder ([`CloneMark::Of`]), by
+    /// the file they are a clone of (sorted).
+    fn live_copies(&self) -> IdMap<Vec<NodeId>> {
+        let mut copies: IdMap<Vec<NodeId>> = IdMap::default();
+        for (&id, info) in &self.clones {
+            if let CloneMark::Of(k) = info.mark {
+                if !self.nodes[id as usize].removed && !self.nodes[k as usize].removed {
+                    copies.entry(k).or_default().push(id);
+                }
+            }
+        }
+        for v in copies.values_mut() {
+            v.sort_unstable();
+        }
+        copies
+    }
+
+    /// Calls `f` for every piece of disk that scanned files share, as far as
+    /// the mapped blocks and clone ids tell, with the files whose size
+    /// counts it (sorted; their exact clones in the same folder, `copies`,
+    /// use it too but count only their private bytes) and its length:
+    ///
+    /// - the sets of files found sharing blocks by mapping them;
+    /// - exact clones whose blocks were not mapped, by clone id (all of a
+    ///   group's files use the same blocks);
+    /// - what is left of a file with exact clones next to it once the
+    ///   pieces above are taken out: it shares that with those clones.
+    ///
+    /// Changed clones that could not be mapped are left out (see
+    /// [`Tree::estimate_failed`]).
+    fn for_each_piece(
+        &self,
+        sharing: &Sharing,
+        copies: &IdMap<Vec<NodeId>>,
+        mut f: impl FnMut(&[NodeId], u64),
+    ) {
+        let mut pieced: IdMap<u64> = IdMap::default();
+        let mut emit = |counted: &[NodeId], bytes: u64| {
+            for c in counted {
+                if copies.contains_key(c) {
+                    *pieced.entry(*c).or_default() += bytes;
+                }
+            }
+            f(counted, bytes);
+        };
         let mut live: Vec<NodeId> = Vec::new();
         for set in &sharing.sets {
             live.clear();
@@ -615,7 +702,9 @@ impl Tree {
                     .copied()
                     .filter(|&m| !self.nodes[m as usize].removed),
             );
-            self.attribute(&live, set.bytes, &mut acc);
+            if !live.is_empty() {
+                emit(&live, set.bytes);
+            }
         }
         // Exact clones whose blocks were not mapped: by clone id, all of a
         // group's files use the same blocks.
@@ -637,21 +726,46 @@ impl Tree {
         for (mut members, bytes) in groups.into_values() {
             if members.len() > 1 {
                 members.sort_unstable();
-                self.attribute(&members, bytes, &mut acc);
+                emit(&members, bytes);
             }
         }
-        let estimated = self.estimate_failed(sharing, &mut acc);
-        let dirs = self.propagate(acc.overlap);
-        let mut contained = self.propagate(acc.inside);
-        for (&d, &o) in &dirs {
-            *contained.entry(d).or_default() += o;
+        let mut keepers: Vec<NodeId> = copies.keys().copied().collect();
+        keepers.sort_unstable();
+        for k in keepers {
+            let rest = self.nodes[k as usize]
+                .size
+                .saturating_sub(pieced.get(&k).copied().unwrap_or(0));
+            f(&[k], rest);
         }
-        Overlap {
-            total: dirs.get(&0).copied().unwrap_or(0),
-            estimated,
-            dirs,
-            contained,
+    }
+
+    /// Per-file cuts added up into every folder above them (see
+    /// [`Overlap::cuts`]). Folders keep an entry even when theirs adds up to
+    /// zero, so their children are known to share.
+    fn propagate_cuts(&self, files: IdMap<i64>) -> IdMap<i64> {
+        let mut per_parent: IdMap<i64> = IdMap::default();
+        for (&f, &c) in &files {
+            *per_parent.entry(self.nodes[f as usize].parent).or_default() += c;
         }
+        let mut out = files;
+        let mut todo: BinaryHeap<NodeId> = per_parent.keys().copied().collect();
+        while let Some(id) = todo.pop() {
+            let v = per_parent[&id];
+            *out.entry(id).or_default() += v;
+            let parent = self.nodes[id as usize].parent;
+            if parent == NO_PARENT {
+                continue;
+            }
+            debug_assert!(parent < id);
+            match per_parent.entry(parent) {
+                std::collections::hash_map::Entry::Occupied(mut e) => *e.get_mut() += v,
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(v);
+                    todo.push(parent);
+                }
+            }
+        }
+        out
     }
 
     /// Adds `bytes` used by all of `files` to the folders above them: a
@@ -817,6 +931,24 @@ impl Tree {
             });
             *acc.overlap.entry(lca).or_default() += overlap;
             *acc.inside.entry(lca).or_default() += sum - overlap;
+            // Fair shares: the files that could not be mapped take the
+            // overlap off their sizes, in proportion to what they share.
+            let unmapped: Vec<&Entry> = group
+                .iter()
+                .map(|&i| &pool[i])
+                .filter(|p| p.unmapped)
+                .collect();
+            let mut left = overlap;
+            for (i, p) in unmapped.iter().enumerate() {
+                let cut = if i + 1 == unmapped.len() {
+                    left
+                } else {
+                    ((overlap as u128 * p.shared as u128) / sum.max(1) as u128) as u64
+                };
+                let cut = cut.min(left);
+                left -= cut;
+                *acc.cuts.entry(p.node).or_default() += cut as i64;
+            }
         }
         true
     }
@@ -1054,6 +1186,200 @@ impl Tree {
     pub fn counted_once(&self, id: NodeId) -> u64 {
         self.get(id)
             .map_or(0, |n| n.size.saturating_sub(self.overlap_below(id)))
+    }
+
+    /// The size the app shows. Every piece of disk that k scanned files use
+    /// is split equally among them: a file takes its private bytes plus
+    /// 1/k of each piece it shares, and a folder the sum of its files. So
+    /// children always add up to their folder, and the root to every block
+    /// counted once (see [`Tree::overlap`]). Changed clones that could not
+    /// be mapped share their estimated overlap in proportion to their shared
+    /// bytes. Scans that did not map clones' blocks (saved by older
+    /// versions) fall back to [`Tree::counted_once`].
+    pub fn fair_size(&self, id: NodeId) -> u64 {
+        let Some(n) = self.get(id) else { return 0 };
+        if !self.overlap.fair {
+            return n.size.saturating_sub(self.overlap_below(id));
+        }
+        match self.overlap.cuts.get(&id) {
+            Some(&cut) => (n.size as i128 - cut as i128).clamp(0, u64::MAX as i128) as u64,
+            None => n.size,
+        }
+    }
+
+    /// Whether [`Tree::fair_size`] of this node splits blocks it shares.
+    pub fn is_fair_share(&self, id: NodeId) -> bool {
+        self.overlap.fair && self.overlap.cuts.contains_key(&id)
+    }
+
+    /// The size with every clone's blocks counted in full, as if each took
+    /// its own space: the allocated size, and for an exact clone counted
+    /// with its private bytes only ([`CloneMark::Of`]) the size of the file
+    /// it is a clone of.
+    pub fn full_size(&self, id: NodeId) -> u64 {
+        let Some(n) = self.get(id) else { return 0 };
+        match self.clone_info(id).map(|c| c.mark) {
+            Some(CloneMark::Of(k)) => n.size.max(self.get(k).map_or(0, |k| k.size)),
+            _ => n.size,
+        }
+    }
+
+    /// The node's own size and its size with shared blocks counted in full,
+    /// when they differ (for [`ViewNode::allocated`]).
+    fn allocated_of(&self, id: NodeId, shown: u64) -> Option<u64> {
+        let full = if self.overlap.fair {
+            if !self.overlap.cuts.contains_key(&id) {
+                return None;
+            }
+            self.full_size(id)
+        } else {
+            if self.overlap_below(id) == 0 {
+                return None;
+            }
+            self.nodes[id as usize].size
+        };
+        (full != shown).then_some(full)
+    }
+
+    /// Bytes per category below `id` as [`Tree::fair_size`] counts them.
+    pub fn fair_category_totals(&self, id: NodeId) -> [u64; CATEGORY_COUNT] {
+        let mut out = self.category_totals(id);
+        // Older scans count clones in full here; the overlap is given apart
+        // (see `Tree::overlap_below`).
+        if !self.is_fair_share(id) {
+            return out;
+        }
+        let n = &self.nodes[id as usize];
+        if n.kind != Kind::Dir {
+            out = [0; CATEGORY_COUNT];
+            out[n.category.index()] = self.fair_size(id);
+            return out;
+        }
+        let mut cut = [0i64; CATEGORY_COUNT];
+        let cuts = &self.overlap.cuts;
+        if (n.items as usize) < cuts.len() {
+            self.for_each_descendant(id, |cid, c| {
+                if c.kind != Kind::Dir {
+                    if let Some(&v) = cuts.get(&cid) {
+                        cut[c.category.index()] += v;
+                    }
+                }
+            });
+        } else {
+            for (&f, &v) in cuts {
+                let c = &self.nodes[f as usize];
+                if c.kind != Kind::Dir && !c.removed && self.is_below(f, id) {
+                    cut[c.category.index()] += v;
+                }
+            }
+        }
+        for (o, c) in out.iter_mut().zip(cut) {
+            *o = (*o as i128 - c as i128).clamp(0, u64::MAX as i128) as u64;
+        }
+        out
+    }
+
+    /// Whether `id` lies below folder `dir` (or is it).
+    fn is_below(&self, mut id: NodeId, dir: NodeId) -> bool {
+        while id != NO_PARENT {
+            if id == dir {
+                return true;
+            }
+            id = self.nodes[id as usize].parent;
+        }
+        false
+    }
+
+    /// About how many bytes moving all of `ids` to the Trash together frees:
+    /// blocks only they use, so clones that share blocks only with each
+    /// other count once. Items inside another item of the list, removed
+    /// items and hidden space are left out. Scans that did not map clones'
+    /// blocks add up [`Tree::reclaimable`] of each item; blocks of changed
+    /// clones that could not be mapped count as staying on the disk.
+    pub fn reclaimable_together(&self, ids: &[NodeId]) -> u64 {
+        let set: HashSet<NodeId> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.get(id).is_some_and(|n| n.kind != Kind::Hidden))
+            .collect();
+        let mut sel: Vec<NodeId> = set
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let mut cur = self.nodes[id as usize].parent;
+                while cur != NO_PARENT {
+                    if set.contains(&cur) {
+                        return false;
+                    }
+                    cur = self.nodes[cur as usize].parent;
+                }
+                true
+            })
+            .collect();
+        sel.sort_unstable();
+        let plain = || sel.iter().map(|&id| self.reclaimable(id)).sum::<u64>();
+        let sharing = match &self.sharing {
+            Some(s) if sel.len() > 1 && !self.clones.is_empty() => s,
+            _ => return plain(),
+        };
+        // Nothing selected shares blocks: each frees what it frees alone.
+        if !sel
+            .iter()
+            .any(|&id| self.is_fair_share(id) || self.shared(id) > 0)
+        {
+            return plain();
+        }
+        let sel_set: HashSet<NodeId> = sel.iter().copied().collect();
+        let mut memo: IdMap<bool> = IdMap::default();
+        let mut chain: Vec<NodeId> = Vec::new();
+        let mut inside = |id: NodeId| -> bool {
+            chain.clear();
+            let mut cur = id;
+            let found = loop {
+                if sel_set.contains(&cur) {
+                    break true;
+                }
+                if let Some(&m) = memo.get(&cur) {
+                    break m;
+                }
+                chain.push(cur);
+                cur = self.nodes[cur as usize].parent;
+                if cur == NO_PARENT {
+                    break false;
+                }
+            };
+            for &c in &chain {
+                memo.insert(c, found);
+            }
+            found
+        };
+        let size: u64 = sel.iter().map(|&id| self.nodes[id as usize].size).sum();
+        let copies = self.live_copies();
+        // Everything the selected items hold, minus what their files share...
+        let mut freed = size as i128;
+        for (&f, info) in &self.clones {
+            if self.nodes[f as usize].removed || !inside(f) {
+                continue;
+            }
+            freed -= match info.mark {
+                CloneMark::Of(_) => 0,
+                _ if copies.contains_key(&f) => self.nodes[f as usize].size,
+                _ => info.shared,
+            } as i128;
+        }
+        // ...plus each shared piece that only they use, once.
+        self.for_each_piece(sharing, &copies, |counted, bytes| {
+            let all_in = counted.iter().all(|&c| {
+                inside(c)
+                    && copies
+                        .get(&c)
+                        .is_none_or(|cp| cp.iter().all(|&x| inside(x)))
+            });
+            if all_in {
+                freed += bytes as i128;
+            }
+        });
+        freed.clamp(0, size as i128) as u64
     }
 
     fn clone_view(&self, id: NodeId) -> CloneView {
@@ -1392,6 +1718,8 @@ impl Tree {
         let n = &self.nodes[id as usize];
         let cv = self.clone_view(id);
         let overlap = self.overlap_below(id);
+        let size = self.fair_size(id);
+        let allocated = self.allocated_of(id, size);
         ViewNode {
             id: id as i64,
             name: if id == 0 {
@@ -1399,8 +1727,9 @@ impl Tree {
             } else {
                 n.name.to_string()
             },
-            size: n.size.saturating_sub(overlap),
-            allocated: (overlap > 0).then_some(n.size),
+            size,
+            allocated,
+            fair: self.overlap.fair && allocated.is_some(),
             items: n.items,
             kind: kind_str(n.kind),
             cat: n.category as u8,
@@ -1422,7 +1751,7 @@ impl Tree {
     /// `min_fraction` of the view root are merged into one group per parent.
     pub fn view(&self, id: NodeId, depth: u32, min_fraction: f64) -> Option<ViewNode> {
         self.get(id)?;
-        let min_size = (self.counted_once(id) as f64 * min_fraction).max(1.0) as u64;
+        let min_size = (self.fair_size(id) as f64 * min_fraction).max(1.0) as u64;
         Some(self.view_rec(id, depth, min_size))
     }
 
@@ -1435,10 +1764,10 @@ impl Tree {
         let mut group_size = 0u64;
         let mut group_items = 0u64;
         for (i, &c) in children.iter().enumerate() {
-            if self.counted_once(c) < min_size {
+            if self.fair_size(c) < min_size {
                 // Children are sorted, so everything after this is smaller.
                 for &rest in &children[i..] {
-                    group_size += self.counted_once(rest);
+                    group_size += self.fair_size(rest);
                     group_items += 1;
                 }
                 break;
@@ -1451,6 +1780,7 @@ impl Tree {
                 name: String::new(),
                 size: group_size,
                 allocated: None,
+                fair: false,
                 items: group_items,
                 kind: "group",
                 cat: Category::Other as u8,
@@ -1487,8 +1817,9 @@ impl Tree {
             out.push(ViewNode {
                 id: -1,
                 name: String::new(),
-                size: rest.iter().map(|&c| self.counted_once(c)).sum(),
+                size: rest.iter().map(|&c| self.fair_size(c)).sum(),
                 allocated: None,
+                fair: false,
                 items: rest.len() as u64,
                 kind: "group",
                 cat: Category::Other as u8,
@@ -1508,16 +1839,16 @@ impl Tree {
         out
     }
 
-    /// Children largest first by the size the UI shows (clones counted once).
-    /// They are kept sorted by allocated size, which only differs below
-    /// folders whose clones overlap.
+    /// Children largest first by the size the UI shows (see
+    /// [`Tree::fair_size`]). They are kept sorted by allocated size, which
+    /// only differs below folders with files that share blocks.
     fn children_by_size(&self, id: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
         let children = &self.nodes[id as usize].children;
-        if self.overlap_below(id) == 0 {
+        if !self.is_fair_share(id) && self.overlap_below(id) == 0 {
             return std::borrow::Cow::Borrowed(children);
         }
         let mut sorted = children.clone();
-        sorted.sort_by_key(|&c| Reverse(self.counted_once(c)));
+        sorted.sort_by_key(|&c| Reverse(self.fair_size(c)));
         std::borrow::Cow::Owned(sorted)
     }
 
@@ -1556,12 +1887,13 @@ impl Tree {
         self.for_each_descendant(id, |cid, n| {
             let old_enough = before_ns.is_none_or(|b| n.mtime != 0 && n.mtime < b);
             if matches!(n.kind, Kind::File | Kind::Link | Kind::Other) && old_enough {
+                let size = self.fair_size(cid);
                 if heap.len() < limit {
-                    heap.push(Reverse((n.size, cid)));
+                    heap.push(Reverse((size, cid)));
                 } else if let Some(Reverse((min, _))) = heap.peek() {
-                    if n.size > *min {
+                    if size > *min {
                         heap.pop();
-                        heap.push(Reverse((n.size, cid)));
+                        heap.push(Reverse((size, cid)));
                     }
                 }
             }
@@ -1574,10 +1906,14 @@ impl Tree {
     fn hit(&self, base: NodeId, id: NodeId) -> ItemHit {
         let n = &self.nodes[id as usize];
         let cv = self.clone_view(id);
+        let size = self.fair_size(id);
+        let allocated = self.allocated_of(id, size);
         ItemHit {
             id,
             name: n.name.to_string(),
-            size: self.counted_once(id),
+            size,
+            allocated,
+            fair: self.overlap.fair && allocated.is_some(),
             kind: kind_str(n.kind),
             cat: n.category as u8,
             rel_path: self.rel_path(base, id),
@@ -1633,9 +1969,7 @@ impl Tree {
     pub fn compare_with(&self, earlier: &Tree) -> Comparison {
         let mut previous = vec![NOT_BEFORE; self.nodes.len()];
         if !self.nodes.is_empty() && !earlier.nodes.is_empty() {
-            previous[0] = earlier.nodes[0]
-                .size
-                .saturating_sub(earlier.hidden + earlier.overlap_below(0));
+            previous[0] = earlier.fair_size(0).saturating_sub(earlier.hidden);
             let mut stack = vec![(0 as NodeId, 0 as NodeId)];
             while let Some((cur, old)) = stack.pop() {
                 let old_children = &earlier.nodes[old as usize].children;
@@ -1664,7 +1998,7 @@ impl Tree {
                     if on.removed || (on.kind == Kind::Dir) != (n.kind == Kind::Dir) {
                         continue;
                     }
-                    previous[c as usize] = on.size.saturating_sub(earlier.overlap_below(o));
+                    previous[c as usize] = earlier.fair_size(o);
                     if n.kind == Kind::Dir {
                         stack.push((c, o));
                     }
@@ -1686,7 +2020,7 @@ impl Tree {
         let mut found: Vec<(u64, NodeId)> = Vec::new();
         self.for_each_descendant(id, |cid, n| {
             if n.kind != Kind::Hidden && n.name.to_lowercase().contains(&q) {
-                found.push((n.size.saturating_sub(self.overlap_below(cid)), cid));
+                found.push((self.fair_size(cid), cid));
             }
         });
         found.sort_by_key(|&(size, _)| Reverse(size));
@@ -1799,6 +2133,42 @@ impl Tree {
             }
         }
         Some(before.saturating_sub(self.nodes[0].size))
+    }
+}
+
+/// Splits `bytes` that `counted` (sorted) and their exact clones in the same
+/// folder use equally among all of them, and adds to `cuts` what each file's
+/// size counts beyond its share: the full piece for a file in `counted`,
+/// nothing for one of their clones (it counts its private bytes only).
+/// Remainders of the division go one byte each to the first files.
+fn split_fairly(
+    counted: &[NodeId],
+    bytes: u64,
+    copies: &IdMap<Vec<NodeId>>,
+    users: &mut Vec<NodeId>,
+    cuts: &mut IdMap<i64>,
+) {
+    users.clear();
+    for c in counted {
+        users.push(*c);
+        if let Some(cp) = copies.get(c) {
+            users.extend_from_slice(cp);
+        }
+    }
+    if users.len() < 2 || bytes == 0 {
+        return;
+    }
+    users.sort_unstable();
+    let k = users.len() as u64;
+    let (base, rem) = (bytes / k, bytes % k);
+    for (i, &u) in users.iter().enumerate() {
+        let share = base + u64::from((i as u64) < rem);
+        let cut = if counted.binary_search(&u).is_ok() {
+            (bytes - share) as i64
+        } else {
+            -(share as i64)
+        };
+        *cuts.entry(u).or_default() += cut;
     }
 }
 

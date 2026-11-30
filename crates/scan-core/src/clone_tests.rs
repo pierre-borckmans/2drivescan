@@ -498,7 +498,51 @@ impl Mapped {
         let (total, _) = self.expected("", gone);
         let size = t.stats().size;
         assert_eq!(t.overlap(), (size - total, false));
+        // Fair shares: every file takes 1/k of each block k files use.
+        let live: Vec<&(String, HashSet<u64>)> = self
+            .blocks
+            .iter()
+            .filter(|(p, _)| !gone.contains(&p.as_str()))
+            .collect();
+        let mut users: HashMap<u64, u64> = HashMap::new();
+        for (_, b) in &live {
+            for &x in b {
+                *users.entry(x).or_default() += 1;
+            }
+        }
+        for (p, b) in &live {
+            let want: f64 = b.iter().map(|x| MB as f64 / users[x] as f64).sum();
+            let got = t.fair_size(id(t, p)) as f64;
+            assert!(
+                (got - want).abs() <= 64.0,
+                "fair share of '{p}': {got} vs {want}"
+            );
+        }
+        assert_eq!(t.fair_size(0), total, "the root counts every block once");
+        check_fair(t);
     }
+}
+
+/// Every folder's size is the sum of its children's, in views and lists
+/// too, and per category; the root takes every block once.
+fn check_fair(t: &Tree) {
+    let mut stack = vec![0 as NodeId];
+    while let Some(d) = stack.pop() {
+        let n = t.get(d).unwrap();
+        if n.kind != Kind::Dir {
+            continue;
+        }
+        let kids: u64 = n.children.iter().map(|&c| t.fair_size(c)).sum();
+        assert_eq!(t.fair_size(d), kids, "children of '{}' add up", rel(t, d));
+        let listed: u64 = t.list_children(d, 1000).iter().map(|v| v.size).sum();
+        assert_eq!(listed, kids);
+        let cats: u64 = t.fair_category_totals(d).iter().sum();
+        assert_eq!(cats, kids, "categories of '{}'", rel(t, d));
+        stack.extend_from_slice(&n.children);
+    }
+    let (overlap, _) = t.overlap();
+    assert_eq!(t.fair_size(0), t.stats().size - overlap);
+    assert_eq!(t.fair_size(0), t.counted_once(0));
 }
 
 #[test]
@@ -532,11 +576,38 @@ fn mapped_clone_generations_count_every_block_once() {
     let t = &m.tree;
     // The estimate takes the group to share only its largest shared part.
     assert_ne!(t.estimated_overlap(), t.overlap().0);
-    // Removing files keeps it exact.
+    let b = t.fair_size(id(t, "vms/b/image.asif"));
+    // Several files together free the blocks only they use.
+    let vms: Vec<NodeId> = ["vms/a", "vms/b/image.asif", "vms/c"]
+        .iter()
+        .map(|p| id(t, p))
+        .collect();
+    assert_eq!(t.reclaimable_together(&vms), m.expected("vms", &[]).1);
+    let golden = id(t, "golden");
+    let all3: Vec<NodeId> = ["golden/gen-1", "golden/gen-2", "golden/gen-3"]
+        .iter()
+        .map(|p| id(t, p))
+        .collect();
+    assert_eq!(
+        t.reclaimable_together(&all3),
+        t.reclaimable(golden),
+        "the three folders free what their parent frees"
+    );
+    // An item inside another one is not counted twice.
+    let mut with_inner = all3.clone();
+    with_inner.push(id(t, "golden/gen-1/image.asif"));
+    assert_eq!(t.reclaimable_together(&with_inner), t.reclaimable(golden));
+    // Removing files keeps it exact, and the files that shared with them
+    // take a larger share.
     let mut m = m;
     let a = id(&m.tree, "vms/a/image.asif");
+    let gen1 = id(&m.tree, "golden/gen-1/image.asif");
+    let gen1_before = m.tree.fair_size(gen1);
     m.tree.remove(a);
     m.check(&["vms/a/image.asif"]);
+    assert!(m.tree.fair_size(gen1) > gen1_before);
+    // b shared blocks 40..90 with a as well.
+    assert!(m.tree.fair_size(id(&m.tree, "vms/b/image.asif")) > b);
     let gen1 = id(&m.tree, "golden/gen-1");
     m.tree.remove(gen1);
     m.check(&["vms/a/image.asif", "golden/gen-1/image.asif"]);
@@ -608,23 +679,190 @@ fn folder_rows_count_clones_once() {
         ("tmp/w.img", &[(0, 3)]),
     ]);
     let t = &m.tree;
+    m.check(&[]);
     let root = t.view(0, 2, 0.0).unwrap();
     // Counted once: 10 + 2 MB in all.
     assert_eq!(root.size, 12 * MB);
     assert_eq!(root.allocated, Some(33 * MB));
+    assert!(root.fair);
+    // Blocks 0..3 are used by four files, 3..8 by three, 8..10 by two:
+    // tmp/w.img takes a quarter of 3 MB, users the rest.
     let users = &root.children[0];
     assert_eq!(users.name, "users");
-    assert_eq!(users.size, 12 * MB);
+    assert_eq!(users.size, 12 * MB - 3 * MB / 4);
     assert_eq!(users.allocated, Some(30 * MB));
-    // Files keep their own size.
+    assert_eq!(root.children[1].size, 3 * MB / 4);
+    // Rows add up to their folder, largest first.
     let b = t.list_children(id(t, "users/b"), 10);
-    assert_eq!(b[0].size, 10 * MB);
-    assert_eq!(b[1].size, 10 * MB);
+    assert_eq!(b[0].name, "z.img");
+    assert_eq!(b[0].allocated, Some(10 * MB));
+    assert!(b[0].fair);
+    assert_eq!(
+        b.iter().map(|v| v.size).sum::<u64>(),
+        t.fair_size(id(t, "users/b"))
+    );
     // The folder itself, in its parent's list and in search results.
     let listed = t.list_children(id(t, "users"), 10);
     let row = listed.iter().find(|v| v.name == "b").unwrap();
-    assert_eq!(row.size, 12 * MB);
-    assert_eq!(t.search(0, "users", 5)[0].size, 12 * MB);
+    assert_eq!(row.size, t.fair_size(id(t, "users/b")));
+    assert_eq!(t.search(0, "users", 5)[0].size, users.size);
+    let hit = &t.search(0, "z.img", 5)[0];
+    assert_eq!((hit.size, hit.allocated), (b[0].size, Some(10 * MB)));
+}
+
+#[test]
+fn exact_clones_split_their_blocks_evenly() {
+    // Small exact clones in three folders (not mapped: below 1 MiB) and a
+    // large original with two exact clones next to it and one elsewhere.
+    let tree = tree_of(&[
+        ("a/x", 300_000),
+        ("b/x", 300_000),
+        ("c/x", 300_000),
+        ("d/golden", 64 * MB),
+        ("d/c1", 0),
+        ("d/c2", 0),
+        ("e/clone", 64 * MB),
+        ("e/plain", MB),
+    ]);
+    let (g, c1, c2, e) = (
+        id(&tree, "d/golden"),
+        id(&tree, "d/c1"),
+        id(&tree, "d/c2"),
+        id(&tree, "e/clone"),
+    );
+    let small = info(300_000, CloneMark::None, 5, 300_000, true);
+    let all = |shared, mark| info(shared, mark, 7, 64 * MB, true);
+    let map: IdMap<CloneInfo> = [
+        (id(&tree, "a/x"), small),
+        (id(&tree, "b/x"), small),
+        (id(&tree, "c/x"), small),
+        (g, all(64 * MB, CloneMark::Copies(2))),
+        (c1, all(0, CloneMark::Of(g))),
+        (c2, all(0, CloneMark::Of(g))),
+        (e, all(64 * MB, CloneMark::None)),
+    ]
+    .into_iter()
+    .collect();
+    let mut tree = tree.with_clone_data(map, Some(Sharing::default()));
+    for p in ["a/x", "b/x", "c/x"] {
+        assert_eq!(tree.fair_size(id(&tree, p)), 100_000);
+    }
+    // golden, its two clones next to it and the one elsewhere: 16 MB each.
+    for f in [g, c1, c2, e] {
+        assert_eq!(tree.fair_size(f), 16 * MB);
+    }
+    assert_eq!(tree.fair_size(id(&tree, "d")), 48 * MB);
+    assert_eq!(tree.fair_size(0), 300_000 + 65 * MB);
+    check_fair(&tree);
+    // Shown with every clone counted in full.
+    let d = tree.list_children(id(&tree, "d"), 10);
+    assert!(d
+        .iter()
+        .all(|v| v.size == 16 * MB && v.allocated == Some(64 * MB)));
+    // Alone, the original frees nothing; with its clones next to it, it
+    // still shares with e/clone; with that too, everything.
+    assert_eq!(tree.reclaimable(g), 0);
+    assert_eq!(tree.reclaimable_together(&[g, c1, c2]), 0);
+    assert_eq!(tree.reclaimable_together(&[g, c1, c2, e]), 64 * MB);
+    assert_eq!(
+        tree.reclaimable_together(&[id(&tree, "d"), id(&tree, "e")]),
+        65 * MB
+    );
+
+    // The original goes: its first clone takes over, three files share.
+    tree.remove(g);
+    check_fair(&tree);
+    assert_eq!(tree.fair_size(0), 300_000 + 65 * MB);
+    let third = tree.fair_size(e);
+    assert!((64 * MB / 3..=64 * MB / 3 + 1).contains(&third));
+    // Then the clone elsewhere: the two left in d share everything.
+    tree.remove(e);
+    check_fair(&tree);
+    assert_eq!(tree.fair_size(c1), 32 * MB);
+    assert_eq!(tree.fair_size(c2), 32 * MB);
+    assert_eq!(tree.fair_size(id(&tree, "d")), 64 * MB);
+    // And one of the small clones: the other two take half each.
+    tree.remove(id(&tree, "c"));
+    assert_eq!(tree.fair_size(id(&tree, "a/x")), 150_000);
+    check_fair(&tree);
+}
+
+#[test]
+fn fair_shares_survive_saving_and_loading() {
+    let m = mapped(&[
+        ("golden/a.img", &[(0, 10)]),
+        ("vms/b.img", &[(0, 6), (20, 24)]),
+        ("vms/c.img", &[(5, 10), (30, 31)]),
+        ("vms/sub/d.img", &[(0, 3)]),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fair.2ds");
+    store::save(&m.tree, &file, 0).unwrap();
+    let loaded = store::load(&file).unwrap();
+    let sizes = |t: &Tree| {
+        let mut v = Vec::new();
+        t.for_each_descendant(0, |n, _| v.push((rel(t, n), t.fair_size(n))));
+        v.sort();
+        v
+    };
+    // Node ids differ after loading, so a remainder byte of a split may go
+    // to another file.
+    for (a, b) in sizes(&loaded).iter().zip(sizes(&m.tree)) {
+        assert_eq!(a.0, b.0);
+        assert!(a.1.abs_diff(b.1) <= 4, "{a:?} vs {b:?}");
+    }
+    check_fair(&loaded);
+}
+
+#[test]
+fn fair_shares_of_files_that_could_not_be_mapped_add_up() {
+    let tree = tree_of(&[
+        ("golden/image.asif", 64 * MB),
+        ("vms/a/image.asif", 64 * MB),
+        ("vms/b/image.asif", 64 * MB),
+    ]);
+    let (g, a, b) = (
+        id(&tree, "golden/image.asif"),
+        id(&tree, "vms/a/image.asif"),
+        id(&tree, "vms/b/image.asif"),
+    );
+    let map: IdMap<CloneInfo> = [
+        (g, info(60 * MB, CloneMark::None, 1, 64 * MB, false)),
+        (a, info(50 * MB, CloneMark::None, 2, 64 * MB, false)),
+        (b, info(40 * MB, CloneMark::None, 3, 64 * MB, false)),
+    ]
+    .into_iter()
+    .collect();
+    let sharing = Sharing {
+        sets: vec![sharing::SharedSet {
+            members: vec![g, a].into_boxed_slice(),
+            bytes: 50 * MB,
+        }],
+        failed: vec![b],
+        ..Default::default()
+    };
+    let tree = tree.with_clone_data(map, Some(sharing));
+    // Mapped: g and a split 50 MB. b's shared bytes count elsewhere.
+    assert_eq!(tree.fair_size(g), 39 * MB);
+    assert_eq!(tree.fair_size(a), 39 * MB);
+    assert_eq!(tree.fair_size(b), 24 * MB);
+    check_fair(&tree);
+}
+
+#[test]
+fn scans_without_mapped_blocks_count_clones_once_per_folder() {
+    // Older scans: no sharing sets, folder sizes as before.
+    let tree = tree_of(&[("a/golden", 64 * MB), ("b/clone", 64 * MB)]);
+    let all = info(64 * MB, CloneMark::None, 7, 64 * MB, true);
+    let tree = with(tree, &[("a/golden", all), ("b/clone", all)]);
+    assert!(!tree.clones_mapped());
+    assert_eq!(tree.fair_size(0), 64 * MB);
+    assert_eq!(tree.fair_size(id(&tree, "a")), 64 * MB);
+    assert!(!tree.view(0, 1, 0.0).unwrap().fair);
+    assert_eq!(
+        tree.reclaimable_together(&[id(&tree, "a"), id(&tree, "b")]),
+        0
+    );
 }
 
 fn rel(t: &Tree, id: NodeId) -> String {
@@ -723,6 +961,29 @@ mod apfs {
         );
         let live = tree.reclaimable(0);
         assert!(live <= tree.stats().size);
+        // Fair shares: the 6 MB the changed clone still shares are used by
+        // five files, the first 2 MB by the four exact clones.
+        let near = |got: u64, want: f64| {
+            assert!(
+                (got as f64 - want * MB as f64).abs() < 64.0 * 1024.0,
+                "{got} vs {want} MB"
+            )
+        };
+        for p in [
+            "same/golden.img",
+            "same/copy1.img",
+            "same/copy2.img",
+            "other/copy3.img",
+        ] {
+            near(tree.fair_size(find(p)), 1.7);
+        }
+        near(tree.fair_size(find("other/changed.img")), 3.2);
+        near(tree.fair_size(find("same")), 5.1);
+        assert_eq!(tree.fair_size(0), once);
+        super::check_fair(&tree);
+        // All of them together free everything.
+        let all: Vec<_> = ["same", "other"].iter().map(|p| find(p)).collect();
+        assert_eq!(tree.reclaimable_together(&all), tree.reclaimable(0));
 
         // Saving, loading and a rescan that reuses the folders keep it.
         let elsewhere = tempfile::tempdir().unwrap();
@@ -810,6 +1071,23 @@ mod apfs {
         assert_eq!(tree.counted_once(find("vm")), 10 * MB);
         // The estimate gets this wrong.
         assert_ne!(tree.estimated_overlap(), 28 * MB);
+        // Fair shares (blocks used by k files count 1/k for each): golden
+        // 2 + 1/3 + 4/5 + 1/4, gen2 and b 1/2 + 1/3 + 4/5 + 1/4, gen3
+        // 1/2 + 1/2 + 4/5 + 1/4, a 1/2 + 1/2 + 4/5 + 1.
+        let near = |got: u64, want: f64| {
+            assert!(
+                (got as f64 - want * MB as f64).abs() < 16.0 * 1024.0,
+                "{got} vs {want} MB"
+            )
+        };
+        let f = |p: &str| tree.fair_size(find(p));
+        near(f("golden"), 2.0 + 1.0 / 3.0 + 0.8 + 0.25);
+        near(f("gen/gen2.img"), 0.5 + 1.0 / 3.0 + 0.8 + 0.25);
+        near(f("gen/gen3.img"), 0.5 + 0.5 + 0.8 + 0.25);
+        near(f("vm/a.img"), 0.5 + 0.5 + 0.8 + 1.0);
+        near(f("vm/b.img"), 0.5 + 1.0 / 3.0 + 0.8 + 0.25);
+        assert_eq!(tree.fair_size(0), 12 * MB);
+        super::check_fair(&tree);
         // Removing the vm folder frees only a's own last MB.
         assert_eq!(tree.reclaimable(find("vm")), MB);
 
@@ -823,5 +1101,7 @@ mod apfs {
             loaded.counted_once(loaded.find_path(&root.join("vm")).unwrap()),
             10 * MB
         );
+        assert_eq!(loaded.fair_size(0), 12 * MB);
+        super::check_fair(&loaded);
     }
 }

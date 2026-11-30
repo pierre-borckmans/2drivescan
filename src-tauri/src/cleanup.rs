@@ -379,11 +379,7 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                     Rule::Holding(names, file) => names.contains(&&*n.name) && holds(tree, n, file),
                     _ => false,
                 });
-                let size = dirs
-                    .iter()
-                    .filter_map(|&d| tree.get(d))
-                    .map(|n| n.size)
-                    .sum();
+                let size = dirs.iter().map(|&d| tree.fair_size(d)).sum();
                 Some(Suggestion {
                     info: false,
                     folders: true,
@@ -412,17 +408,19 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                     // A single file, such as Docker's disk image: show the
                     // folder it is in.
                     Rule::Info if node.kind != Kind::Dir => {
-                        base(Some(node.parent), shown, node.size, 1).into()
+                        base(Some(node.parent), shown, tree.fair_size(id), 1).into()
                     }
                     _ if node.kind != Kind::Dir => continue,
-                    Rule::Info => base(Some(id), shown, node.size, node.children.len()).into(),
+                    Rule::Info => {
+                        base(Some(id), shown, tree.fair_size(id), node.children.len()).into()
+                    }
                     Rule::Contents => {
                         let kids: Vec<NodeId> = node.children.clone();
                         Some(Suggestion {
                             info: false,
                             truncated: kids.len() > MAX_ITEMS,
                             ids: kids.iter().copied().take(MAX_ITEMS).collect(),
-                            ..base(Some(id), shown, node.size, kids.len())
+                            ..base(Some(id), shown, tree.fair_size(id), kids.len())
                         })
                     }
                     Rule::OldFiles(days) => {
@@ -440,7 +438,7 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
                                 && n.mtime != 0
                                 && n.mtime < cutoff
                             {
-                                files.push((n.size, cid));
+                                files.push((tree.fair_size(cid), cid));
                             }
                         });
                         files.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
@@ -482,11 +480,9 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
 /// What removing a suggestion's items frees, as far as the scan knows.
 fn reclaimable(tree: &Tree, s: &Suggestion) -> Option<u64> {
     if !s.ids.is_empty() {
-        let (mut size, mut frees) = (0u64, 0u64);
-        for &id in &s.ids {
-            size += tree.get(id).map_or(0, |n| n.size);
-            frees += tree.reclaimable(id);
-        }
+        let size: u64 = s.ids.iter().map(|&id| tree.fair_size(id)).sum();
+        // Clones that share blocks only with each other count once.
+        let frees = tree.reclaimable_together(&s.ids);
         // Items beyond the ones listed count fully.
         return Some(frees + s.size.saturating_sub(size));
     }
@@ -506,7 +502,10 @@ const CSV_MAX_ROWS: usize = 1_000_000;
 pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std::io::Result<usize> {
     // UTF-8 byte order mark: spreadsheet apps then read names correctly.
     // New columns go at the end, so existing spreadsheets keep working.
-    out.write_all("\u{feff}Path,Type,Size (bytes),Size,Items,Modified,Frees (bytes)\n".as_bytes())?;
+    out.write_all(
+        "\u{feff}Path,Type,Size (bytes),Size,Items,Modified,Frees (bytes),Full size (bytes)\n"
+            .as_bytes(),
+    )?;
     let mut rows = 0;
     let mut stack: Vec<(NodeId, String)> = vec![(id, tree.path_of(id).display().to_string())];
     let sep = std::path::MAIN_SEPARATOR;
@@ -519,8 +518,9 @@ pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std:
         } else {
             date(n.mtime)
         };
-        // Folders count APFS clones once, as in the app.
-        let size = tree.counted_once(cur);
+        // As in the app: blocks that APFS clones share are split fairly
+        // among the files that use them (see `Tree::fair_size`).
+        let size = tree.fair_size(cur);
         // What moving it to the Trash frees: less than its size for APFS
         // clones that share blocks with files elsewhere.
         let frees = if n.kind == Kind::Hidden {
@@ -528,16 +528,23 @@ pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std:
         } else {
             tree.reclaimable(cur).to_string()
         };
+        // With every clone's blocks counted in full.
+        let full = if n.kind == Kind::Hidden {
+            String::new()
+        } else {
+            tree.full_size(cur).to_string()
+        };
         writeln!(
             out,
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{}",
             quote(&path),
             kind,
             size,
             human(size),
             n.items,
             modified,
-            frees
+            frees,
+            full
         )?;
         rows += 1;
         if rows >= CSV_MAX_ROWS {

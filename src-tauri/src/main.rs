@@ -135,11 +135,18 @@ struct ViewResponse {
 struct TypeTotals {
     cats: [u64; scan_core::CATEGORY_COUNT],
     hidden: u64,
+    /// The folder's size as shown (see `Tree::fair_size`); in scans that did
+    /// not map clones' blocks, its size with every clone counted in full.
     total: u64,
-    /// Clone bytes counted more than once in `cats` and `total` (see
+    /// Clone bytes counted more than once in the folder's full size (see
     /// `Tree::overlap_below`).
     overlap: u64,
     overlap_estimated: bool,
+    /// `cats` and `total` split blocks shared by clones fairly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fair: bool,
+    /// With `fair`: the size with every clone counted in full.
+    allocated: u64,
 }
 
 #[derive(Serialize)]
@@ -861,7 +868,7 @@ fn changes(
         Ok(Some(ChangesResponse {
             previous_ms: cmp.previous_ms,
             delta: cmp.delta(t, id).unwrap_or(0),
-            size: t.counted_once(id),
+            size: t.fair_size(id),
             items: cmp.changes(t, id, limit.clamp(1, 5000)),
         }))
     })
@@ -1079,12 +1086,15 @@ fn type_totals(state: State<'_, AppState>, id: NodeId) -> CmdResult<TypeTotals> 
         let node = t
             .get(id)
             .ok_or_else(|| "item no longer exists".to_string())?;
+        let fair = t.is_fair_share(id);
         Ok(TypeTotals {
-            cats: t.category_totals(id),
+            cats: t.fair_category_totals(id),
             hidden: t.hidden_below(id),
-            total: node.size,
+            total: if fair { t.fair_size(id) } else { node.size },
             overlap: t.overlap_below(id),
             overlap_estimated: t.overlap().1,
+            fair,
+            allocated: node.size,
         })
     })
 }
@@ -1120,7 +1130,7 @@ fn resolve_items(state: State<'_, AppState>, ids: Vec<NodeId>) -> CmdResult<Vec<
                 ResolvedItem {
                     id,
                     name: n.name.to_string(),
-                    size: t.counted_once(id),
+                    size: t.fair_size(id),
                     kind: scan_core::kind_str(n.kind),
                     cat: n.category as u8,
                     path: t.path_of(id).display().to_string(),
@@ -1132,6 +1142,14 @@ fn resolve_items(state: State<'_, AppState>, ids: Vec<NodeId>) -> CmdResult<Vec<
             })
             .collect())
     })
+}
+
+/// About how much moving all of `ids` to the Trash together frees: clones
+/// that share blocks only with each other count once (see
+/// `Tree::reclaimable_together`).
+#[tauri::command(async)]
+fn frees_together(state: State<'_, AppState>, ids: Vec<NodeId>) -> CmdResult<u64> {
+    with_tree(&state, |t| Ok(t.reclaimable_together(&ids)))
 }
 
 #[tauri::command(async)]
@@ -1239,11 +1257,14 @@ async fn trash_nodes(
             .write()
             .map_err(|_| "state poisoned".to_string())?;
         guard.as_mut().map(|tree| {
+            // Blocks shared with clones that stay are not freed; blocks only
+            // the removed items shared count once.
+            let reclaimable = tree.reclaimable_together(&removed);
+            let mut smaller = 0u64;
             for &id in &removed {
-                // Blocks shared with clones that stay are not freed.
-                let reclaimable = tree.reclaimable(id);
-                freed += tree.remove(id).unwrap_or(0).min(reclaimable);
+                smaller += tree.remove(id).unwrap_or(0);
             }
+            freed = smaller.min(reclaimable);
             tree.stats()
         })
     };
@@ -1299,6 +1320,7 @@ fn main() {
             type_totals,
             node_path,
             resolve_items,
+            frees_together,
             reveal_node,
             open_node,
             open_external,
