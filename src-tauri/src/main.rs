@@ -91,6 +91,11 @@ struct ProgressEvent {
     elapsed_ms: u64,
     /// A previous scan of this folder is being used.
     incremental: bool,
+    /// The walk is done and the blocks of APFS clones are being mapped, in
+    /// `clones_total` pieces of which `clones_done` are done.
+    measuring: bool,
+    clones_done: u64,
+    clones_total: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -626,6 +631,9 @@ fn run_scan(
                         current: s.current,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                         incremental,
+                        measuring: s.measuring,
+                        clones_done: s.clones_done,
+                        clones_total: s.clones_total,
                     },
                 );
                 std::thread::sleep(Duration::from_millis(90));
@@ -848,13 +856,12 @@ fn changes(
         return Ok(None);
     };
     with_tree(&state, |t| {
-        let node = t
-            .get(id)
+        t.get(id)
             .ok_or_else(|| "item no longer exists".to_string())?;
         Ok(Some(ChangesResponse {
             previous_ms: cmp.previous_ms,
             delta: cmp.delta(t, id).unwrap_or(0),
-            size: node.size,
+            size: t.counted_once(id),
             items: cmp.changes(t, id, limit.clamp(1, 5000)),
         }))
     })
@@ -1113,7 +1120,7 @@ fn resolve_items(state: State<'_, AppState>, ids: Vec<NodeId>) -> CmdResult<Vec<
                 ResolvedItem {
                     id,
                     name: n.name.to_string(),
-                    size: n.size,
+                    size: t.counted_once(id),
                     kind: scan_core::kind_str(n.kind),
                     cat: n.category as u8,
                     path: t.path_of(id).display().to_string(),

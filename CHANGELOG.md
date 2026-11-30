@@ -9,8 +9,14 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   the original, so five clones of a 12 GB disk image take 12 GB, not 60. 2DriveScan used to add them up anyway.
   Exact clones in one folder now count once (the one with the smallest name keeps the size, the others show
   "Clone of ..."). Clones spread over several folders, and clones that were changed afterwards, are subtracted
-  from the scan total, the center of the chart and hidden space: exact clones by their APFS clone id, changed
-  clones estimated by file length or name, marked with ~. The usage tooltip lists how much was counted more than once.
+  from the scan total, the center of the chart and hidden space. Exact clones are grouped by their APFS clone id.
+  For clones that were changed, 2DriveScan asks macOS where each file's blocks are on the disk and counts every
+  block once, so VM images cloned from a golden image that was itself rebuilt from older generations add up
+  correctly. This takes a few seconds at the end of a scan ("Measuring the space clones share"). Only files it
+  cannot open fall back to an estimate by file length or name, marked with ~. Folder sizes in the list, the chart
+  slices, search results and the CSV export count clones once too, so a folder no longer looks bigger than the
+  disk; the tooltip still gives the size with every clone counted in full. The usage tooltip lists how much was
+  counted more than once.
   Tooltips, list rows, the Collector and the Trash confirmation say how much is shared and how much moving an item
   to the Trash really frees. Duplicates no longer lists clones that share all their space, and the CSV export has a
   new "Frees (bytes)" column at the end.

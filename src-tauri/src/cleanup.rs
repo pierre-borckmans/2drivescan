@@ -519,6 +519,8 @@ pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std:
         } else {
             date(n.mtime)
         };
+        // Folders count APFS clones once, as in the app.
+        let size = tree.counted_once(cur);
         // What moving it to the Trash frees: less than its size for APFS
         // clones that share blocks with files elsewhere.
         let frees = if n.kind == Kind::Hidden {
@@ -531,8 +533,8 @@ pub fn write_csv(tree: &Tree, id: NodeId, out: &mut impl std::io::Write) -> std:
             "{},{},{},{},{},{},{}",
             quote(&path),
             kind,
-            n.size,
-            human(n.size),
+            size,
+            human(size),
             n.items,
             modified,
             frees

@@ -273,7 +273,9 @@ function makeTree(seed = 7) {
 
 // Like Tree::with_clones / compute_overlap in crates/scan-core/src/tree.rs:
 // shared bytes per folder, and clone bytes counted more than once,
-// attributed to the deepest folder holding each group of clones.
+// attributed to the deepest folder holding each group of clones. The app maps
+// where changed clones share blocks and counts them exactly; the demo's
+// changed clones all come from one image, which the grouping below models.
 function computeClones(nodes, rootId) {
   const live = nodes.filter((n) => !n.removed);
   for (const n of live) if (n.kind === 'dir') n.shared = n.overlap = n.contained = 0;
@@ -346,17 +348,16 @@ function computeClones(nodes, rootId) {
   }
   const raw = parts.reduce((s, p) => s + p.overlap, 0);
   const total = Math.min(raw, sharedTotal);
-  let estimated = false;
   for (const p of parts) {
     const bytes = raw ? (p.overlap * total) / raw : 0;
     if (!bytes) continue;
-    estimated ||= p.estimated;
     up(p.folder, (a) => {
       a.overlap += bytes;
       a.contained += p.contained;
     });
   }
-  nodes[rootId].overlapEstimated = estimated;
+  // The app maps the blocks of changed clones, so its overlap is exact.
+  nodes[rootId].overlapEstimated = false;
 }
 
 export function createMock() {
@@ -395,6 +396,10 @@ export function createMock() {
   };
   const lockedNode = (id) => nodes[id].kind !== 'hidden' && isLocked(pathOf(id));
 
+  // Folders count clones once (Tree::counted_once); files keep their size.
+  const once = (n) => (n.kind === 'dir' ? Math.max(0, n.size - (n.overlap || 0)) : n.size);
+  const bySize = (ids) => (ids.some((c) => nodes[c].overlap > 0) ? [...ids].sort((a, b) => once(nodes[b]) - once(nodes[a])) : ids);
+
   // Clone fields, as Tree::clone_view sends them.
   const reclaimable = (n) => {
     if (n.kind === 'hidden') return 0;
@@ -418,7 +423,8 @@ export function createMock() {
       {
         id: n.id,
         name: id === rootId ? rootPath : n.name,
-        size: n.size,
+        size: once(n),
+        ...(n.kind === 'dir' && n.overlap > 0 ? { allocated: n.size } : {}),
         items: n.items,
         kind: kindOf(n),
         cat: n.cat,
@@ -433,15 +439,15 @@ export function createMock() {
   const view = (id, depth, minSize) => {
     const v = leaf(id);
     if (depth === 0) return v;
-    const kids = nodes[id].children;
+    const kids = bySize(nodes[id].children);
     v.children = [];
     let gs = 0;
     let gi = 0;
     for (let i = 0; i < kids.length; i++) {
       const c = nodes[kids[i]];
-      if (c.size < minSize) {
+      if (once(c) < minSize) {
         for (let j = i; j < kids.length; j++) {
-          gs += nodes[kids[j]].size;
+          gs += once(nodes[kids[j]]);
           gi++;
         }
         break;
@@ -480,7 +486,7 @@ export function createMock() {
       stack.push(...n.children);
     }
   };
-  const hit = (base, n) => ({ id: n.id, name: n.name, size: n.size, kind: n.kind, cat: n.cat, rel_path: relPath(base, n.id), modified_ms: n.mtime || 0, ...cloneFields(n) });
+  const hit = (base, n) => ({ id: n.id, name: n.name, size: once(n), kind: n.kind, cat: n.cat, rel_path: relPath(base, n.id), modified_ms: n.mtime || 0, ...cloneFields(n) });
   const findPath = (path) => {
     const parts = path.split('/').filter(Boolean);
     const base = rootPath.split('/').filter(Boolean);
@@ -674,6 +680,10 @@ export function createMock() {
           incremental,
           current: pathOf(sample[Math.floor(f * (sample.length - 1))] ?? rootId),
           elapsed_ms: el,
+          // At the end the app maps where APFS clones share blocks.
+          measuring: f >= 0.9 && f < 1,
+          clones_done: Math.round(Math.max(0, f - 0.9) * 10 * 12),
+          clones_total: 12,
         });
         if (f >= 1) {
           clearInterval(timer);
@@ -697,7 +707,7 @@ export function createMock() {
     },
     get_view: ({ id, depth }) => {
       if (!live(id)) throw new Error('item no longer exists');
-      const root = view(id, Math.min(depth, 8), Math.max(1, nodes[id].size * (0.5 / 360)));
+      const root = view(id, Math.min(depth, 8), Math.max(1, once(nodes[id]) * (0.5 / 360)));
       return {
         root,
         crumbs: ancestors(id).map((a) => ({ id: a, name: a === rootId ? rootPath : nodes[a].name })),
@@ -706,11 +716,11 @@ export function createMock() {
     },
     list_children: ({ id, limit }) => {
       if (!live(id)) return [];
-      const kids = nodes[id].children;
+      const kids = bySize(nodes[id].children);
       const out = kids.slice(0, limit).map(leaf);
       if (kids.length > limit) {
         const rest = kids.slice(limit);
-        out.push({ id: -1, name: '', size: rest.reduce((s, c) => s + nodes[c].size, 0), items: rest.length, kind: 'group', cat: 7 });
+        out.push({ id: -1, name: '', size: rest.reduce((s, c) => s + once(nodes[c]), 0), items: rest.length, kind: 'group', cat: 7 });
       }
       return out;
     },
@@ -725,7 +735,7 @@ export function createMock() {
       if (!q) return [];
       const found = [];
       descendants(id, (n) => n.kind !== 'hidden' && n.name.toLowerCase().includes(q) && found.push(n));
-      return found.sort((a, b) => b.size - a.size).slice(0, limit).map((n) => hit(id, n));
+      return found.sort((a, b) => once(b) - once(a)).slice(0, limit).map((n) => hit(id, n));
     },
     type_totals: ({ id }) => {
       const n = nodes[id];
@@ -739,7 +749,7 @@ export function createMock() {
       return ids.filter(live).map((id) => {
         const n = nodes[id];
         const covered = ancestors(id).slice(0, -1).some((a) => set.has(a));
-        return { id, name: n.name, size: n.size, kind: n.kind, cat: n.cat, path: pathOf(id), covered, ...(lockedNode(id) ? { locked: true } : {}), ...(n.shared > 0 ? { shared: n.shared } : {}), reclaimable: Math.round(reclaimable(n)) };
+        return { id, name: n.name, size: once(n), kind: n.kind, cat: n.cat, path: pathOf(id), covered, ...(lockedNode(id) ? { locked: true } : {}), ...(n.shared > 0 ? { shared: n.shared } : {}), reclaimable: Math.round(reclaimable(n)) };
       });
     },
     load_comparison: () => {
@@ -752,10 +762,10 @@ export function createMock() {
       const items = nodes[id].children
         .map((c) => nodes[c])
         .filter((n) => !n.removed && n.kind !== 'hidden' && delta(n) !== 0)
-        .map((n) => ({ id: n.id, name: n.name, size: n.size, kind: n.kind, cat: n.cat, has_children: n.children.length > 0, delta: delta(n), new: n.prev == null }))
+        .map((n) => ({ id: n.id, name: n.name, size: once(n), kind: n.kind, cat: n.cat, has_children: n.children.length > 0, delta: delta(n), new: n.prev == null }))
         .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))
         .slice(0, limit);
-      return { previous_ms: PREVIOUS_MS, delta: delta(nodes[id]), size: nodes[id].size, items };
+      return { previous_ms: PREVIOUS_MS, delta: delta(nodes[id]), size: once(nodes[id]), items };
     },
     find_duplicates: ({ id, minSize }) => {
       clearInterval(dupTimer);

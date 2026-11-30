@@ -83,10 +83,6 @@ function displayName(node) {
   return node.name;
 }
 
-/** "+1.2 GB" / "−300 MB" for a change in size. */
-/** Size with clones counted once (folders whose clones overlap). */
-const countedOnce = (node) => Math.max(0, node.size - (node.overlap || 0));
-
 /**
  * What APFS clones mean for an item, in one sentence, or '' when nothing:
  * an exact clone of a sibling, an original with clones next to it, or space
@@ -96,12 +92,14 @@ function cloneNote(item) {
   if (item.clone_of) return t('clone_of', { name: item.clone_of });
   if (item.clones > 0) return t(item.clones === 1 ? 'clone_has_one' : 'clone_has', { n: count(item.clones) });
   const lines = [];
-  if (item.overlap > 0) lines.push(t('clone_overlap', { size: bytes(countedOnce(item)), overlap: bytes(item.overlap) }));
+  // Folder sizes count clones once; `allocated` counts every clone in full.
+  if (item.overlap > 0) lines.push(t('clone_overlap', { allocated: bytes(item.allocated ?? item.size + item.overlap), overlap: bytes(item.overlap) }));
   // The scan root cannot go to the Trash.
   if (item.shared > 0 && item.frees != null && item.id !== state.rootId) lines.push(t('clone_shared', { shared: bytes(item.shared), frees: bytes(item.frees) }));
   return lines.join(' ');
 }
 
+/** "+1.2 GB" / "−300 MB" for a change in size. */
 function signedBytes(n) {
   if (!n) return bytes(0);
   return `${n > 0 ? '+' : '−'}${bytes(Math.abs(n))}`;
@@ -508,7 +506,11 @@ function onProgress(p) {
   $('#sc-files').textContent = count(p.files);
   $('#sc-dirs').textContent = count(p.dirs);
   $('#sc-time').textContent = duration(p.elapsed_ms);
-  if (p.current) $('#sc-path').textContent = truncateMiddle(p.current, 96);
+  if (p.measuring) {
+    // After the walk: mapping where APFS clones share blocks (macOS).
+    const pct = p.clones_total ? Math.floor((p.clones_done / p.clones_total) * 100) : 0;
+    $('#sc-path').textContent = t('measuring_clones', { pct });
+  } else if (p.current) $('#sc-path').textContent = truncateMiddle(p.current, 96);
   const reused = $('#sc-reused');
   if (reused && p.incremental) {
     reused.hidden = false;
@@ -766,8 +768,8 @@ function renderCenter(node = null, { hoverCenter = false } = {}) {
   if (!el || !state.view) return;
   const focus = state.view.root;
   const n = node || focus;
-  // Folders show their size with clones counted once.
-  const [num, unit] = bytesParts(n.kind === 'dir' ? countedOnce(n) : n.size);
+  // Folders come with their size counting clones once.
+  const [num, unit] = bytesParts(n.size);
   let sub;
   if (node && node !== focus) sub = percent(node.size, focus.size);
   else if (n.kind === 'dir') sub = itemsLabel(n.items);
@@ -1133,7 +1135,7 @@ function renderPanelHead() {
   const root = state.view.root;
   $('#p-title').textContent = displayName(root);
   $('#p-title').title = state.view.path;
-  $('#p-sub').textContent = `${bytes(countedOnce(root))} · ${itemsLabel(root.items)}`;
+  $('#p-sub').textContent = `${bytes(root.size)} · ${itemsLabel(root.items)}`;
   $('#p-sub').title = cloneNote(root);
 }
 

@@ -8,8 +8,14 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
   blokken met het origineel, dus vijf klonen van een schijfkopie van 12 GB nemen 12 GB in, geen 60. 2DriveScan
   telde ze toch allemaal op. Exacte klonen in één map tellen nu één keer (die met de kleinste naam houdt de
   grootte, de andere tonen "Kloon van ..."). Klonen verspreid over meerdere mappen, en klonen die daarna zijn
-  aangepast, gaan af van het scantotaal, het midden van de grafiek en de verborgen ruimte: exacte klonen via hun
-  APFS-kloon-id, aangepaste klonen geschat op bestandslengte of naam, gemarkeerd met ~. De tooltip van de gebruiksbalk toont
+  aangepast, gaan af van het scantotaal, het midden van de grafiek en de verborgen ruimte. Exacte klonen worden
+  gegroepeerd op hun APFS-kloon-id. Voor aangepaste klonen vraagt 2DriveScan aan macOS waar de blokken van elk
+  bestand op de schijf staan en telt het elk blok één keer, zodat VM-schijfkopieën die gekloond zijn van een
+  basiskopie die zelf uit oudere generaties is opgebouwd, juist optellen. Dat duurt een paar seconden aan het eind
+  van een scan ("Gedeelde ruimte van klonen meten"). Alleen bestanden die het niet kan openen krijgen nog een
+  schatting op bestandslengte of naam, gemarkeerd met ~. Mapgroottes in de lijst, de stukken van de grafiek,
+  zoekresultaten en de CSV-export tellen klonen ook één keer, zodat een map niet meer groter lijkt dan de schijf;
+  de tooltip geeft nog de grootte met elke kloon volledig meegeteld. De tooltip van de gebruiksbalk toont
   hoeveel er meer dan eens geteld was. Tooltips, lijstregels, de verzamelbak en de bevestiging voor de prullenmand
   vertellen hoeveel er gedeeld wordt en hoeveel het verplaatsen echt vrijmaakt. Dubbele bestanden toont geen klonen
   meer die al hun ruimte delen, en de CSV-export heeft achteraan een nieuwe kolom "Frees (bytes)".
