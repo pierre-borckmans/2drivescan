@@ -11,9 +11,9 @@ export const URLS = {
   site: 'https://2drivescan.app',
   download: 'https://2drivescan.app/download',
   changelog: 'https://2drivescan.app/changelog',
-  repo: 'https://github.com/joostiphone/2drivescan',
-  bug: 'https://github.com/joostiphone/2drivescan/issues/new?template=bug_report.yml',
-  idea: 'https://github.com/joostiphone/2drivescan/issues/new?template=feature_request.yml',
+  repo: 'https://github.com/pierre-borckmans/2drivescan',
+  bug: 'https://github.com/pierre-borckmans/2drivescan/issues/new?template=bug_report.yml',
+  idea: 'https://github.com/pierre-borckmans/2drivescan/issues/new?template=feature_request.yml',
   fda: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
 };
 

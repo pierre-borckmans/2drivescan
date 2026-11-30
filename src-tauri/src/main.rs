@@ -1147,7 +1147,7 @@ fn open_node(app: AppHandle, state: State<'_, AppState>, id: NodeId) -> CmdResul
 fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
     const ALLOWED: &[&str] = &[
         "https://2drivescan.app",
-        "https://github.com/joostiphone/2drivescan",
+        "https://github.com/pierre-borckmans/2drivescan",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
         "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
         "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension",

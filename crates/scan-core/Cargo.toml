@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.87"
 license = "MIT"
 description = "Fast, parallel disk-usage scanner that powers 2DriveScan"
-repository = "https://github.com/joostiphone/2drivescan"
+repository = "https://github.com/pierre-borckmans/2drivescan"
 publish = false
 
 [dependencies]

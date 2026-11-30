@@ -28,7 +28,7 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
 - New Tauri commands must be registered in `generate_handler!` and mirrored in `ui/js/mock.js`.
 - Before pushing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Commits are authored by the owner, with Claude as co-author. In a fresh checkout first run
-  `git config user.name "joostiphone"` and `git config user.email "16277235+joostiphone@users.noreply.github.com"`
+  `git config user.name "Pierre Borckmans"` and `git config user.email "5610359+pierre-borckmans@users.noreply.github.com"`
   (GitHub's no-reply address, so no private email ends up in the public history), and end each message with a
   `Co-Authored-By: Claude …` line.
 - UI check without a desktop: `npm run preview`, then screenshot with Playwright.
@@ -50,13 +50,15 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
 
 ## Releasing
 1. `node scripts/bump-version.mjs X.Y.Z`, run `cargo update --workspace` (updates Cargo.lock), commit.
-2. Push `main`, then start the release: `git tag vX.Y.Z && git push origin vX.Y.Z`, or (cloud sessions cannot
+2. Push `main`, then start the release: `git tag vX.Y.Z && git push fork vX.Y.Z`, or (cloud sessions cannot
    push tags) `gh workflow run release.yml --ref main`, which creates the tag on publish.
-   `.github/workflows/release.yml` builds macOS (universal dmg, signed + notarized),
+   `.github/workflows/release.yml` builds macOS (universal dmg; ad-hoc signed unless the Apple secrets of docs/macos-signing.md are set),
    Windows (x64 msi/nsis, arm64 nsis), Linux (x64 + arm64 deb/rpm/AppImage) and publishes the release.
 3. Add the release to `CHANGELOG.md` and `CHANGELOG.nl.md` before tagging; the website picks up the new
    installers automatically.
-4. Auto-update: releases are signed with the owner's updater key (secrets `TAURI_SIGNING_PRIVATE_KEY*`,
-   public key in `tauri.conf.json`); tauri-action uploads `latest.json`, which installed apps read from
-   `releases/latest/download/latest.json`. Check the macOS job log says "Update packages will be signed".
-   Never change the public key: existing installs would stop accepting updates.
+4. Auto-update: installed apps read `releases/latest/download/latest.json` from this fork
+   (pierre-borckmans/2drivescan), which tauri-action uploads. Update packages are signed with the fork's updater
+   key: the private key is `~/.tauri/2drivescan-fork.key` on the owner's Mac (password in the Keychain item
+   "2DriveScan updater key password") and in the fork's secrets `TAURI_SIGNING_PRIVATE_KEY*`; the public key is
+   in `tauri.conf.json`. Check the macOS job log says "Update packages will be signed". Never change the public
+   key: existing installs would stop accepting updates.

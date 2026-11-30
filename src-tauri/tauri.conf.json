@@ -75,9 +75,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc4RENBODYzQ0IyMDlDMDYKUldRR25DRExZNmpjZUg0ZTd2NHRwMTRCRUh1Njh2OEFML1VMUE5wWjA3TkdIaWxqSnBwUGRTSUcK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA0OEE2ODRFNUE5MzYwRjkKUldUNVlKTmFUbWlLQk11RFRlWitDSmREODIyZGNabW11TXovT2hBd1pSdHBadUJDYUMvSzYxWWMK",
       "endpoints": [
-        "https://github.com/joostiphone/2drivescan/releases/latest/download/latest.json"
+        "https://github.com/pierre-borckmans/2drivescan/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
