@@ -634,6 +634,8 @@ export function createMock() {
 
   let currentScan = null;
   let dupTimer = null;
+  // What the demo moved to the Trash (it is not in the demo's .Trash folder).
+  const inTrash = { items: 0, bytes: 0 };
   // Saved scans, as the real app keeps them between sessions.
   const saved = new Map([
     ['/', { root_path: '/', scanned_at_ms: Date.now() - 2 * 3600 * 1000, elapsed_ms: 48_000, complete: true, size: 520e9, files: 4_751_801, dirs: 512_000, unreadable: 14, nodes: 0 }],
@@ -986,9 +988,32 @@ export function createMock() {
       let smaller = 0;
       for (const id of todo) smaller += remove(id);
       const s = stats();
+      const freed = Math.min(frees, smaller);
+      // They now sit in the Trash: nothing is freed until it is emptied.
+      inTrash.items += todo.length;
+      inTrash.bytes += freed;
       // The real app sees the Trash change on disk and refreshes quietly.
       if (todo.length) setTimeout(fakeRefresh, 1200);
-      return { removed: todo, failed: [], freed: Math.min(frees, smaller), stats: s };
+      return { removed: todo, failed: [], freed, stats: s };
+    },
+    // Like src-tauri/src/trashbin.rs: measured "on disk" (the demo's .Trash
+    // folder plus what the demo moved to the Trash).
+    trash_usage: () => {
+      const id = nodes && findPath('/Users/joost/.Trash');
+      const kids = id == null ? [] : nodes[id].children.filter(live);
+      return { items: kids.length + inTrash.items, bytes: Math.round(kids.reduce((sum, c) => sum + once(nodes[c]), 0) + inTrash.bytes) };
+    },
+    empty_trash: () => {
+      const before = handlers.trash_usage();
+      const id = nodes && findPath('/Users/joost/.Trash');
+      const removed = id == null ? [] : nodes[id].children.filter(live);
+      for (const c of removed) remove(c);
+      inTrash.items = 0;
+      inTrash.bytes = 0;
+      // The startup disk gets the space back.
+      VOLUMES[0].available = Math.min(VOLUMES[0].total, VOLUMES[0].available + before.bytes);
+      const vol = VOLUMES.find((v) => v.mount_point === rootPath);
+      return { freed: before.bytes, items: before.items, left: 0, removed, stats: nodes ? stats() : null, volume: vol ? { ...vol } : null };
     },
   };
 

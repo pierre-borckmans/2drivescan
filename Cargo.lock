@@ -4479,6 +4479,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "twodrivescan"
 version = "0.5.0"
 dependencies = [
+ "libc",
  "plist",
  "scan-core",
  "serde",
@@ -4491,6 +4492,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "trash",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

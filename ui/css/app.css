@@ -2213,6 +2213,24 @@ body[data-screen='scan'] .update-banner {
   color: var(--danger);
 }
 
+.toast-action {
+  pointer-events: auto;
+  margin-left: 4px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent-grad);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast-action:hover {
+  filter: brightness(1.08);
+}
+
 .toast.out {
   opacity: 0;
   transform: translateY(6px);

@@ -14,6 +14,13 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   the gap, the status line says "Changes detected" with a Refresh link that checks every folder in the background.
   "Changes" keeps comparing with your last real scan; the updated scan is saved every few minutes and when you
   quit, so the next start begins from it. Switch it off in Settings → Scans → "Keep scan up to date".
+- **Empty the Trash from the app.** Moving items to the Trash frees nothing until the Trash is emptied, so the
+  Trash cleanup suggestion and the message after "Move to Trash" now have an "Empty Trash" button. It measures
+  what the Trash holds on disk and asks "Permanently delete N items (size) in the Trash?" before it deletes
+  anything. On a Mac, Finder empties the Trash (every drive and iCloud Drive), so the first time macOS asks whether
+  2DriveScan may control Finder. On Windows the Recycle Bin of every drive is emptied, on Linux every trash folder.
+  Afterwards the items leave the open scan, the scan is saved again and the free space is read again. The message
+  after "Move to Trash" no longer says the space is freed: it says how much emptying the Trash will free.
 - **APFS clones count once.** On a Mac, a copy made with `cp -c` or the Finder's Duplicate shares its blocks with
   the original, so five clones of a 12 GB disk image take 12 GB, not 60. 2DriveScan used to add them up anyway.
   Exact clones in one folder now count once (the one with the smallest name keeps the size, the others show

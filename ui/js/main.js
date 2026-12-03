@@ -148,14 +148,28 @@ function setScreen(name) {
   hideMenu();
 }
 
-function toast(message, kind = 'ok') {
+/** Shows a message; `action` ({ label, run }) adds a button to it. */
+function toast(message, kind = 'ok', action = null) {
   const root = $('#toast-root');
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `${icon(kind === 'ok' ? 'check' : 'warn')}<span>${esc(message)}</span>`;
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'toast-action';
+    b.textContent = action.label;
+    b.addEventListener('click', () => {
+      el.remove();
+      action.run();
+    });
+    el.appendChild(b);
+  }
   root.appendChild(el);
-  setTimeout(() => el.classList.add('out'), 3600);
-  setTimeout(() => el.remove(), 4000);
+  // Give the user time to reach the button.
+  const life = action ? 8000 : 3600;
+  setTimeout(() => el.classList.add('out'), life);
+  setTimeout(() => el.remove(), life + 400);
 }
 
 function errText(e) {
@@ -1556,6 +1570,7 @@ async function renderCleanup(body, token) {
             ${sg.command ? `<button class="btn btn-sm" type="button" data-copy-cmd="${i}">${icon('copy')}${esc(t('clean_copy_cmd'))}</button>` : ''}
             ${sg.focus != null ? `<button class="btn btn-sm ghost" type="button" data-show="${i}">${esc(t('clean_show'))}</button>` : ''}
             ${sg.info ? '' : `<button class="btn btn-sm" type="button" data-collect="${i}">${icon('trash')}${esc(t('clean_collect'))}</button>`}
+            ${sg.key === 'trash' ? `<button class="btn btn-sm" type="button" data-empty-trash>${icon('trash')}${esc(t(isWindows() ? 'empty_recycle' : 'empty_trash'))}</button>` : ''}
           </div>
         </div>`;
   };
@@ -1578,6 +1593,7 @@ async function renderCleanup(body, token) {
     }),
   );
   body.querySelectorAll('[data-collect]').forEach((b) => b.addEventListener('click', () => addManyToCollector(list[+b.dataset.collect].ids)));
+  body.querySelector('[data-empty-trash]')?.addEventListener('click', confirmEmptyTrash);
 }
 
 // ------------------------------------------------------------------ export
@@ -1996,34 +2012,118 @@ function confirmTrash() {
     try {
       const report = await api.trashNodes(items.map((i) => i.id));
       close();
-      for (const id of report.removed) state.collector.delete(id);
-      if (report.stats) state.result.stats = report.stats;
       if (report.failed.length && report.removed.length) {
         toast(t('trash_partial', { ok: report.removed.length, failed: report.failed.length }), 'err');
       } else if (report.failed.length) {
         toast(t('trash_failed', { name: report.failed[0].name, error: report.failed[0].error }), 'err');
       } else {
-        toast(t('trash_done', { size: bytes(report.freed) }));
+        // Nothing is freed until the Trash is emptied: offer to do that.
+        toast(t(recycle ? 'trash_done_recycle' : 'trash_done', { size: bytes(report.freed) }), 'ok', {
+          label: t(recycle ? 'empty_recycle' : 'empty_trash').replace('…', ''),
+          run: confirmEmptyTrash,
+        });
       }
-      await resolveCollector();
-      state.suggest = null;
-      if (state.dup.result) {
-        const gone = new Set(report.removed);
-        const groups = state.dup.result.groups
-          .map((g) => ({ ...g, files: g.files.filter((f) => !gone.has(f.id)) }))
-          .filter((g) => g.files.length > 1)
-          .map((g) => ({ ...g, wasted: g.size * (g.files.length - 1) }));
-        state.dup.result = { ...state.dup.result, groups, total_groups: groups.length, wasted: groups.reduce((a, g) => a + g.wasted, 0) };
-      }
-      renderStatus();
-      renderUsage();
-      navigate(state.focusId, 'pop');
+      await afterRemoval(report.removed, report.stats);
     } catch (e) {
       close();
       toast(errText(e), 'err');
     }
   });
   $('#m-ok').focus();
+}
+
+/** Updates the screen after items were deleted from disk (or trashed). */
+async function afterRemoval(removed, stats) {
+  for (const id of removed) state.collector.delete(id);
+  if (stats) state.result.stats = stats;
+  await resolveCollector();
+  state.suggest = null;
+  if (state.dup.result) {
+    const gone = new Set(removed);
+    const groups = state.dup.result.groups
+      .map((g) => ({ ...g, files: g.files.filter((f) => !gone.has(f.id)) }))
+      .filter((g) => g.files.length > 1)
+      .map((g) => ({ ...g, wasted: g.size * (g.files.length - 1) }));
+    state.dup.result = { ...state.dup.result, groups, total_groups: groups.length, wasted: groups.reduce((a, g) => a + g.wasted, 0) };
+  }
+  renderStatus();
+  renderUsage();
+  navigate(state.focusId, 'pop');
+}
+
+// ------------------------------------------------------------------ empty the Trash
+
+const AUTOMATION_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation';
+
+/**
+ * Asks before emptying the Trash: the only action that deletes files for
+ * good. The size shown is measured on disk when the dialog opens.
+ */
+async function confirmEmptyTrash() {
+  const recycle = isWindows();
+  const root = $('#modal-root');
+  root.innerHTML = `
+    <div class="modal-overlay">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="empty-h">
+        <div class="modal-icon">${icon('trash')}</div>
+        <h3 id="empty-h">${esc(t(recycle ? 'empty_measuring_recycle' : 'empty_measuring'))}</h3>
+        <p>${esc(t('empty_body'))}</p>
+        ${isMac() ? `<p class="modal-note">${icon('info')} ${esc(t('empty_note_mac'))}</p>` : ''}
+        <div class="modal-actions">
+          <button class="btn" id="m-cancel" type="button">${esc(t('cancel'))}</button>
+          <button class="btn danger" id="m-ok" type="button" disabled>${icon('trash')}${esc(t(recycle ? 'empty_recycle' : 'empty_trash').replace('…', ''))}</button>
+        </div>
+      </div>
+    </div>`;
+  const modal = root.querySelector('.modal');
+  let busy = false;
+  const close = () => {
+    if (root.contains(modal)) root.innerHTML = '';
+  };
+  $('#m-cancel').addEventListener('click', close);
+  root.querySelector('.modal-overlay').addEventListener('click', (e) => e.target === e.currentTarget && !busy && close());
+  $('#m-cancel').focus();
+
+  let usage = null;
+  try {
+    usage = await api.trashUsage();
+  } catch {
+    // Unknown: the dialog asks without the size.
+  }
+  if (!root.contains(modal)) return;
+  if (usage && usage.items === 0) {
+    close();
+    toast(t(recycle ? 'empty_already_recycle' : 'empty_already'));
+    return;
+  }
+  const title = !usage
+    ? t(recycle ? 'empty_title_unknown_recycle' : 'empty_title_unknown')
+    : t(`empty_title${usage.items === 1 ? '_one' : ''}${recycle ? '_recycle' : ''}`, { n: count(usage.items), size: bytes(usage.bytes) });
+  $('#empty-h').textContent = title;
+  const ok = $('#m-ok');
+  ok.disabled = false;
+  ok.focus();
+  ok.addEventListener('click', async () => {
+    busy = true;
+    ok.disabled = true;
+    $('#m-cancel').disabled = true;
+    ok.lastChild.textContent = t(recycle ? 'emptying_recycle' : 'emptying');
+    try {
+      const report = await api.emptyTrash();
+      close();
+      if (report.volume && state.result?.volume) state.result.volume = report.volume;
+      if (report.left > 0) toast(t(recycle ? 'empty_partial_recycle' : 'empty_partial', { size: bytes(report.freed), n: count(report.left) }), 'err');
+      else toast(t(recycle ? 'empty_done_recycle' : 'empty_done', { size: bytes(report.freed) }));
+      if (state.result) await afterRemoval(report.removed, report.stats);
+    } catch (e) {
+      close();
+      if (errText(e) === 'automation_denied') {
+        toast(t('empty_automation'), 'err', { label: t('fda_open'), run: () => api.openExternal(AUTOMATION_URL).catch((err) => toast(errText(err), 'err')) });
+      } else {
+        toast(t(recycle ? 'empty_failed_recycle' : 'empty_failed', { error: errText(e) }), 'err');
+      }
+    }
+  });
 }
 
 // ------------------------------------------------------------------ updates

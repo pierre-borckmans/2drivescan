@@ -12,5 +12,7 @@
   <string>2DriveScan measures how much space is used on removable drives.</string>
   <key>NSNetworkVolumesUsageDescription</key>
   <string>2DriveScan measures how much space is used on network drives.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>2DriveScan asks Finder to empty the Trash when you choose Empty Trash.</string>
 </dict>
 </plist>
