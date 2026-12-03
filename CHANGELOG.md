@@ -1,7 +1,6 @@
 # Changelog
 
-All notable changes to 2DriveScan. The website shows this file on its changelog page;
-the Dutch version lives in `CHANGELOG.nl.md`.
+All notable changes to 2DriveScan. The website shows this file on its changelog page.
 
 ## Unreleased
 

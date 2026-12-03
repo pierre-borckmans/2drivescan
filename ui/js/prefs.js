@@ -4,8 +4,8 @@
 const PREFS = {
   // 'system' | 'light' | 'dark'. Stored as 'light' / 'dark'; system = no entry.
   theme: { key: '2ds-theme', def: 'system', values: ['system', 'light', 'dark'] },
-  // 'system' | 'en' | 'nl'
-  language: { key: '2ds-lang', def: 'system', values: ['system', 'en', 'nl'] },
+  // 'system' | 'en'
+  language: { key: '2ds-lang', def: 'system', values: ['system', 'en'] },
   // 'auto' (binary on Windows, decimal elsewhere) | 'decimal' | 'binary'
   units: { key: '2ds-units', def: 'auto', values: ['auto', 'decimal', 'binary'] },
   // Chart coloring when a scan opens: 'folder' | 'type'

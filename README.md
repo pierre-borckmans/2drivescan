@@ -42,7 +42,7 @@
   sizes as CSV.
 - **Collector.** Drag items from the chart or the list into the Collector, review them, and move them to the
   Trash or Recycle Bin in one go. Nothing is ever deleted permanently, so you can always restore items.
-- **Native everywhere.** Light and dark mode, English and Dutch, reveal in Finder, Explorer or your file
+- **Native everywhere.** Light and dark mode, reveal in Finder, Explorer or your file
   manager, and keyboard shortcuts.
 - **Settings.** Theme, language, 1000- or 1024-based sizes, chart depth and animations, saved scans, and
   updates, in one window (`Ctrl/⌘ + ,`).

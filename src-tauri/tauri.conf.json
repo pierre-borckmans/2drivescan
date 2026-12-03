@@ -66,8 +66,7 @@
       "nsis": {
         "installMode": "currentUser",
         "languages": [
-          "English",
-          "Dutch"
+          "English"
         ],
         "displayLanguageSelector": false
       }

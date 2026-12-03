@@ -1,7 +1,7 @@
 # 2DriveScan – notes for Claude
 
 Free, open source DaisyDisk alternative. Tauri 2 app: Rust backend, plain HTML/CSS/JS frontend (no bundler).
-The owner communicates in Dutch; the app UI and repo docs are English (UI also has a Dutch translation).
+The app UI and repo docs are English only (this fork dropped the Dutch translation and changelog).
 
 ## Layout
 - `crates/scan-core` – parallel scanner (rayon) + arena tree (`Tree`, stable `NodeId`s). Pure Rust, unit tests.
@@ -32,7 +32,7 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
 - `ui/js/main.js` – app controller; `sunburst.js` – canvas chart with camera-based zoom animation;
   `treemap.js` – squarified treemap with the same interface and colors;
   `mock.js` – demo backend used when `window.__TAURI__` is missing (browser preview / website demo);
-  `i18n.js` – en + nl strings. Keep both languages in sync when adding strings.
+  `i18n.js` – UI strings (English only).
   `settings.js` – settings dialog; `prefs.js` – preferences in localStorage (a new setting goes in `PREFS`,
   the dialog, and `applyPref` in main.js).
 
@@ -65,12 +65,12 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
 - UI check without a desktop: `npm run preview`, then screenshot with Playwright.
 
 ## Website (`website/`, 2drivescan.app)
-- Laravel 13, no database, no build step. Texts in `website/lang/{en,nl}/site.php` (keep both in sync).
+- Laravel 13, no database, no build step. Texts in `website/lang/en/site.php` (`lang/nl` is upstream's and no longer kept up to date).
 - The site shows downloads live from GitHub Releases, embeds `ui/` as a live demo, and renders
-  `CHANGELOG.md` / `CHANGELOG.nl.md`. The server deploys `main` every 5 minutes (`website/deploy/2drivescan-deploy`,
+  `CHANGELOG.md`. The server deploys `main` every 5 minutes (`website/deploy/2drivescan-deploy`,
   atomic releases with health check and rollback; layout in `website/README.md`).
-- **Whenever the app changes, update the website in the same change:** feature texts in both languages,
-  `docs/screenshots/` (re-render with Playwright), and both changelogs. Pushing to `main` deploys it.
+- **Whenever the app changes, update the website in the same change:** feature texts,
+  `docs/screenshots/` (re-render with Playwright), and the changelog. Pushing to `main` deploys it.
 - `/stats`: public download statistics from GitHub's download counters (`DownloadStats`), with a daily
   history written by `artisan downloads:snapshot` (hourly `2drivescan-downloads.timer` on the server).
 - Tests: `cd website && php artisan test && ./vendor/bin/pint --test`.
@@ -85,7 +85,7 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
    push tags) `gh workflow run release.yml --ref main`, which creates the tag on publish.
    `.github/workflows/release.yml` builds macOS (universal dmg; ad-hoc signed unless the Apple secrets of docs/macos-signing.md are set),
    Windows (x64 msi/nsis, arm64 nsis), Linux (x64 + arm64 deb/rpm/AppImage) and publishes the release.
-3. Add the release to `CHANGELOG.md` and `CHANGELOG.nl.md` before tagging; the website picks up the new
+3. Add the release to `CHANGELOG.md` before tagging; the website picks up the new
    installers automatically.
 4. Auto-update: installed apps read `releases/latest/download/latest.json` from this fork
    (pierre-borckmans/2drivescan), which tauri-action uploads. Update packages are signed with the fork's updater

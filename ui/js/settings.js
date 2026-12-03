@@ -161,7 +161,7 @@ const PAGE_RENDER = {
         <div class="set-group-title">${esc(t('set_appearance'))}</div>
         <div class="set-card">
           ${row(t('set_theme'), '', seg('theme', [['system', t('opt_system')], ['light', t('theme_light')], ['dark', t('theme_dark')]]))}
-          ${row(t('set_language'), '', seg('language', [['system', t('opt_system')], ...LANGUAGES]))}
+          ${LANGUAGES.length > 1 ? row(t('set_language'), '', seg('language', [['system', t('opt_system')], ...LANGUAGES])) : ''}
           ${row(t('set_units'), t('set_units_hint'), seg('units', [['auto', t('opt_auto')], ['decimal', '1000'], ['binary', '1024']]))}
         </div>
       </div>
