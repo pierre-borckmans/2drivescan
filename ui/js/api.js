@@ -56,4 +56,7 @@ export const api = {
   setLiveRefresh: (enabled) => invoke('set_live_refresh', { enabled }),
   refreshNow: () => invoke('refresh_now'),
   liveStatus: () => invoke('live_status'),
+  vmImages: () => invoke('vm_images'),
+  vmBreakdown: (id, force = false) => invoke('vm_breakdown', { id, force }),
+  vmAction: (id, action) => invoke('vm_action', { id, action }),
 };

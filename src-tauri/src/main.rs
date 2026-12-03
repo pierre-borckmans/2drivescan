@@ -8,6 +8,7 @@ mod protect;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod snapshots;
 mod trashbin;
+mod vmimages;
 mod volumes;
 
 use std::path::{Path, PathBuf};
@@ -56,6 +57,8 @@ struct AppState {
     pending_update: Mutex<Option<Update>>,
     /// Keeping the open scan up to date (see `live`).
     live: live::LiveState,
+    /// What container and VM tools' disk images hold (see `vmimages`).
+    vm: vmimages::VmState,
 }
 
 #[derive(Serialize)]
@@ -832,6 +835,9 @@ fn get_view(state: State<'_, AppState>, id: NodeId, depth: u32) -> CmdResult<Vie
             c.annotate(t, &mut root);
         }
         mark_locked(t, &mut root);
+        // Disk images of container tools get the parts their tool reported.
+        let min_size = (root.size as f64 * MIN_ARC_FRACTION).max(1.0) as u64;
+        vmimages::overlay_view(t, &state.vm, &mut root, depth.min(MAX_VIEW_DEPTH), min_size);
         Ok(ViewResponse {
             root,
             crumbs: t.crumbs(id),
@@ -852,11 +858,16 @@ fn mark_locked(t: &Tree, v: &mut ViewNode) {
 fn list_children(state: State<'_, AppState>, id: NodeId, limit: usize) -> CmdResult<Vec<ViewNode>> {
     let cmp = comparison(&state);
     with_tree(&state, |t| {
+        // A disk image of a container tool: the parts its tool reported.
+        if let Some(parts) = vmimages::overlay_list(t, &state.vm, id) {
+            return Ok(parts);
+        }
         let mut list = t.list_children(id, limit.clamp(1, 5000));
         if let Some(c) = &cmp {
             list.iter_mut().for_each(|v| c.annotate(t, v));
         }
         list.iter_mut().for_each(|v| mark_locked(t, v));
+        vmimages::mark_list(t, &state.vm, &mut list);
         Ok(list)
     })
 }
@@ -1507,6 +1518,9 @@ fn main() {
             live::set_live_refresh,
             live::refresh_now,
             live::live_status,
+            vmimages::vm_images,
+            vmimages::vm_breakdown,
+            vmimages::vm_action,
         ])
         .on_window_event(|window, event| {
             // Closing the window during a scan: save its progress first.

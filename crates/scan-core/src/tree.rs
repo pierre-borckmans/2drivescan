@@ -194,8 +194,42 @@ pub struct ViewNode {
     /// Not present in the previous scan (only when comparing).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new: bool,
+    /// Set by the app on nodes that are not files of the scan: the parts of
+    /// a disk image that a tool reported (see [`PartInfo`]), and on the disk
+    /// image itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<Box<PartInfo>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ViewNode>,
+}
+
+/// What the app knows about a node that a tool reported rather than the scan
+/// found (kind `"part"`, id -1), or about the disk image that holds such
+/// parts. The tree never stores these: the app adds them to views.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PartInfo {
+    /// What it is: `"image"` for the disk image itself, otherwise the kind of
+    /// part (`"volumes"`, `"volume"`, `"system"`, ...). The UI labels it.
+    pub key: &'static str,
+    /// The tool the disk image belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<&'static str>,
+    /// Disk image: whether a breakdown is shown, and if not, why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<&'static str>,
+    /// Used by a container or machine (or not), when the tool says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_use: Option<bool>,
+    /// The size the tool reported, when `size` was scaled down so the parts
+    /// fit the disk image's size on disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported: Option<u64>,
+    /// Extra facts to show (a container's state, an image's tag, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Command the user can copy (never run by the app).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// A flat search / largest-files hit.
@@ -1788,6 +1822,7 @@ impl Tree {
             overlap,
             delta: None,
             new: false,
+            part: None,
             children: Vec::new(),
         }
     }
@@ -1839,6 +1874,7 @@ impl Tree {
                 overlap: 0,
                 delta: None,
                 new: false,
+                part: None,
                 children: Vec::new(),
             });
         }
@@ -1878,6 +1914,7 @@ impl Tree {
                 overlap: 0,
                 delta: None,
                 new: false,
+                part: None,
                 children: Vec::new(),
             });
         }

@@ -190,6 +190,11 @@ function makeTree(seed = 7) {
   const mkdirs = (path) => path.split('/').reduce(subdir, 0);
   const home = 'Users/joost';
   add('Docker.raw', mkdirs(`${home}/Library/Containers/com.docker.docker/Data/vms/0/data`), 'file', 18.4 * GB, CAT.app);
+  // OrbStack keeps Docker and its Linux machines in one sparse disk image
+  // (see VM_DEMO below for what the demo says is inside).
+  const orb = mkdirs(`${home}/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data`);
+  add('data.img.raw', orb, 'file', 46.2 * GB, CAT.app);
+  add('swap.img', orb, 'file', 1.07 * GB, CAT.app);
   const devices = mkdirs(`${home}/Library/Developer/CoreSimulator/Devices`);
   ['4C1F0A2E', '9B7D51C3', 'E2A86F04'].forEach((d, i) => add('data', subdir(devices, d), 'file', [3.1, 2.2, 1.4][i] * GB, CAT.app));
   const mod = mkdirs(`${home}/go/pkg/mod`);
@@ -355,6 +360,110 @@ function computeClones(nodes, rootId) {
   nodes[rootId].overlapEstimated = false;
 }
 
+// What the demo's container tools report (see src-tauri/src/vmimages.rs).
+// Synthetic names; sizes in GB.
+const VM_IMAGES = [
+  { path: '/Users/joost/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img.raw', tool: 'orbstack' },
+  { path: '/Users/joost/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw', tool: 'docker_desktop' },
+];
+
+function vmDemo() {
+  const G = 1e9;
+  const it = (key, name, gb, inUse, detail = null, command = null) => ({ key, name, size: Math.round(gb * G), in_use: inUse, ...(detail ? { detail } : {}), ...(command ? { command } : {}) });
+  return {
+    volumes: [
+      it('volume', 'pgdata', 9.6, true),
+      it('volume', 'minio-objects', 6.2, false),
+      it('volume', 'old-elastic-data', 4.1, false),
+      it('volume', '3f9c2e71d04b8a65c1e0f7a2b9d3c4e5f60718293a4b5c6d7e8f9012a3b4c5d6', 1.3, false),
+      it('volume', '9a8b7c6d5e4f30211f2e3d4c5b6a79880a1b2c3d4e5f60718293a4b5c6d7e8f9', 0.9, false),
+      it('volume', 'redis-cache', 0.4, true),
+    ],
+    images: [
+      it('image', 'node:22', 1.1, true),
+      it('image', 'a1b2c3d4e5f6', 0.9, false),
+      it('image', 'grafana/grafana:11', 0.52, false),
+      it('image', 'postgres:16', 0.45, true),
+      it('image', 'python:3.12-slim', 0.15, false),
+      it('shared_layers', '', 1.4, null),
+    ],
+    containers: [
+      it('container', 'worker-1', 0.31, false, 'Exited (0) 3 weeks ago'),
+      it('container', 'api-1', 0.02, true, 'Up 2 days'),
+      it('container', 'db-1', 0.004, true, 'Up 2 days'),
+    ],
+    build_cache: [
+      it('cache', '[build 3/5] RUN npm ci', 1.4, false),
+      it('cache', '[build 4/5] RUN cargo build --release', 1.1, false),
+      it('cache', '[stage-1 2/3] COPY --from=build /app /app', 0.4, false),
+      it('cache', 'source.local k7p2q9x4m1z8', 0.3, false),
+    ],
+    machines: [
+      it('machine', 'ubuntu-dev', 7.5, true, 'running', 'orb delete ubuntu-dev'),
+      it('machine', 'bench', 2.1, false, 'stopped', 'orb delete bench'),
+    ],
+  };
+}
+
+function vmBreakdown(tool, demo) {
+  const measured_ms = Date.now();
+  if (tool !== 'orbstack') return { tool, status: 'stopped', groups: [], offers: [], measured_ms };
+  const groups = Object.entries(demo)
+    .map(([key, items]) => ({ key, items: [...items].sort((a, b) => b.size - a.size), size: items.reduce((s, i) => s + i.size, 0) }))
+    .filter((g) => g.items.length)
+    .sort((a, b) => b.size - a.size);
+  const offer = (action, command, list, names = true) =>
+    list.length ? [{ action, command, frees: list.reduce((s, i) => s + i.size, 0), count: list.length, names: names ? list.map((i) => i.name).slice(0, 50) : [] }] : [];
+  const offers = [
+    ...offer('volume_prune', 'docker volume prune -a', demo.volumes.filter((i) => i.in_use === false)),
+    ...offer('image_prune', 'docker image prune -a', demo.images.filter((i) => i.in_use === false)),
+    ...offer('builder_prune', 'docker builder prune -a', demo.build_cache, false),
+    ...offer('container_prune', 'docker container prune', demo.containers.filter((i) => i.in_use === false)),
+  ];
+  return { tool, status: 'ok', groups, offers, measured_ms };
+}
+
+const VM_LABELS = { volumes: 'Docker volumes', images: 'Docker images', containers: 'Containers', build_cache: 'Build cache', machines: 'Linux machines', shared_layers: 'Shared image layers', cache_other: 'Other build cache', volumes_other: 'Docker volumes', system: 'VM system & other' };
+
+/** Same as `attach` in src-tauri/src/vmimages.rs: parts that add up to the image's size. */
+function attachParts(v, bd, levels, minSize, maxItems) {
+  v.part = { key: 'image', tool: bd.tool, status: bd.status };
+  if (bd.status !== 'ok') return v;
+  v.has_children = true;
+  if (!levels) return v;
+  const reported = bd.groups.reduce((s, g) => s + g.size, 0);
+  const scaled = reported > v.size;
+  const scale = (x) => (scaled ? Math.floor((x * v.size) / reported) : x);
+  const part = (name, size, items, info) => ({ id: -1, name, size, items, kind: 'part', cat: 7, part: info });
+  let used = 0;
+  v.children = bd.groups.map((g) => {
+    const sizes = g.items.map((i) => scale(i.size));
+    const gsize = sizes.reduce((a, b) => a + b, 0);
+    used += gsize;
+    const node = part(VM_LABELS[g.key], gsize, g.items.length, { key: g.key, ...(scaled ? { reported: g.size } : {}) });
+    node.has_children = g.items.length > 0;
+    if (levels >= 2) {
+      node.children = [];
+      let rs = 0;
+      let ri = 0;
+      g.items.forEach((item, i) => {
+        if (sizes[i] < minSize || i >= maxItems) {
+          rs += sizes[i];
+          ri++;
+          return;
+        }
+        const info = { key: item.key, ...(item.in_use != null ? { in_use: item.in_use } : {}), ...(item.detail ? { detail: item.detail } : {}), ...(item.command ? { command: item.command } : {}), ...(scaled ? { reported: item.size } : {}) };
+        node.children.push(part(item.name || VM_LABELS[item.key], sizes[i], 1, info));
+      });
+      if (ri) node.children.push({ id: -1, name: '', size: rs, items: ri, kind: 'group', cat: 7 });
+    }
+    return node;
+  });
+  if (v.size > used) v.children.push(part(VM_LABELS.system, v.size - used, 0, { key: 'system' }));
+  v.children.sort((a, b) => b.size - a.size);
+  return v;
+}
+
 export function createMock() {
   const listeners = new Map();
   const emit = (event, payload) => (listeners.get(event) || []).forEach((cb) => cb(payload));
@@ -368,6 +477,12 @@ export function createMock() {
   let nodes = null;
   let rootId = 0;
   let rootPath = '/';
+  // What the demo's container tools hold (changed by vm_action), and the
+  // breakdowns asked so far (image id -> breakdown).
+  let vmData = vmDemo();
+  const vmAsked = new Map();
+  const vmImages = () => VM_IMAGES.map((img) => ({ ...img, id: findPath(img.path) })).filter((img) => img.id != null && live(img.id));
+  const vmOf = (id) => (vmAsked.has(id) && live(id) ? vmAsked.get(id) : null);
   let timer = null;
   let scanId = 0;
 
@@ -462,6 +577,8 @@ export function createMock() {
 
   const view = (id, depth, minSize) => {
     const v = leaf(id);
+    const bd = vmOf(id);
+    if (bd) return attachParts(v, bd, depth, minSize, Infinity);
     if (depth === 0) return v;
     const kids = bySize(nodes[id].children);
     v.children = [];
@@ -766,8 +883,10 @@ export function createMock() {
     },
     list_children: ({ id, limit }) => {
       if (!live(id)) return [];
+      const bd = vmOf(id);
+      if (bd) return attachParts(leaf(id), bd, 2, 0, 500).children || [];
       const kids = bySize(nodes[id].children);
-      const out = kids.slice(0, limit).map(leaf);
+      const out = kids.slice(0, limit).map((c) => (vmOf(c) ? attachParts(leaf(c), vmOf(c), 0, 1, 0) : leaf(c)));
       if (kids.length > limit) {
         const rest = kids.slice(limit);
         out.push({ id: -1, name: '', size: rest.reduce((s, c) => s + once(nodes[c]), 0), items: rest.length, kind: 'group', cat: 7 });
@@ -885,7 +1004,7 @@ export function createMock() {
       place('xcode_derived', 'Library/Developer/Xcode/DerivedData', { dev: true });
       place('device_support', 'Library/Developer/Xcode/iOS DeviceSupport', { dev: true });
       place('simulators', 'Library/Developer/CoreSimulator/Devices', { command: 'xcrun simctl delete unavailable' });
-      place('docker', 'Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw', { command: 'docker system prune' });
+      for (const img of vmImages()) out.push({ ...base, key: 'vm_image', focus: img.id, path: img.path, size: once(nodes[img.id]), count: 1, ids: [], info: true, dev: true, tool: img.tool });
       place('homebrew', 'Library/Caches/Homebrew', { command: 'brew cleanup --prune=all' });
       place('go_modules', 'go/pkg/mod', { command: 'go clean -modcache' });
       const nix = rootId === 0 && nodes[0].children.map((c) => nodes[c]).find((n) => n.kind === 'hidden' && n.name === 'Nix Store');
@@ -1000,6 +1119,48 @@ export function createMock() {
     },
     // Like src-tauri/src/trashbin.rs: measured "on disk" (the demo's .Trash
     // folder plus what the demo moved to the Trash).
+    vm_images: () => vmImages().map((img) => ({ id: img.id, path: img.path, tool: img.tool, size: once(nodes[img.id]) })),
+    vm_breakdown: ({ id }) => {
+      const img = vmImages().find((x) => x.id === id);
+      if (!img) throw new Error('not a disk image');
+      const bd = vmBreakdown(img.tool, vmData);
+      vmAsked.set(id, bd);
+      return bd;
+    },
+    vm_action: ({ id, action }) => {
+      const img = vmImages().find((x) => x.id === id);
+      if (!img) throw new Error('not a disk image');
+      if (img.tool !== 'orbstack') throw new Error('not_running');
+      const take = (key, pick) => {
+        const gone = vmData[key].filter(pick);
+        vmData = { ...vmData, [key]: vmData[key].filter((i) => !pick(i)) };
+        return gone.reduce((s, i) => s + i.size, 0);
+      };
+      const reclaimed = {
+        volume_prune: () => take('volumes', (i) => i.in_use === false),
+        image_prune: () => take('images', (i) => i.in_use === false),
+        builder_prune: () => take('build_cache', () => true),
+        container_prune: () => take('containers', (i) => i.in_use === false),
+      }[action]?.();
+      if (reclaimed == null) throw new Error('unknown action');
+      const bd = vmBreakdown(img.tool, vmData);
+      vmAsked.set(id, bd);
+      // OrbStack gives the space back a moment later; the open scan sees the
+      // disk image shrink (as "Keep scan up to date" would).
+      setTimeout(() => {
+        const n = nodes[id];
+        if (!live(id)) return;
+        const shrink = Math.min(reclaimed, n.size);
+        n.size -= shrink;
+        for (let a = n.parent; a != null && a >= 0; a = nodes[a].parent) {
+          nodes[a].size -= shrink;
+          if (nodes[a].cats) nodes[a].cats[n.cat] -= shrink;
+          if (a === rootId) break;
+        }
+        emit('scan-refreshed', { stats: stats(), volume: currentVolume || null, folders: 1, added: 0, removed: 0, changed: 1, elapsed_ms: 30 });
+      }, 1500);
+      return { reclaimed, breakdown: bd };
+    },
     trash_usage: () => {
       const id = nodes && findPath('/Users/joost/.Trash');
       const kids = id == null ? [] : nodes[id].children.filter(live);

@@ -9,6 +9,16 @@ the Dutch version lives in `CHANGELOG.nl.md`.
   loading the saved copy again (about 1.7 s less on a full disk), and the scan screen now says when it loads the
   previous scan, reads what changed and finishes up, instead of sitting at zero. Opening a saved scan shows a
   loading screen, and the volume details that come from `diskutil` are read while the scan loads.
+- **See inside Docker's and OrbStack's disk images.** OrbStack, Docker Desktop, Colima, Podman and Rancher Desktop
+  keep everything in one large disk image, which used to be a single block in the chart. When the tool is running,
+  2DriveScan now asks it what is inside and the image opens like a folder: Docker volumes, images, containers,
+  build cache and OrbStack's Linux machines, each with its size and whether anything uses it, plus "VM system &
+  other" for the rest. The parts always add up to what the image takes on disk. A tool that is not running is never
+  started: the image then says "Start OrbStack to see what is inside" (or that the tool is not installed).
+  Unused volumes, unused images, build cache and stopped containers can be removed with a Run button. Like
+  emptying the Trash, it first lists what goes and how much it frees, and runs the cleanup only on that image's
+  own engine. Deleting a Linux machine is never done by the app: it shows the `orb delete` command to copy. The
+  Docker cleanup suggestion no longer suggests `docker system prune`, which leaves volumes behind.
 - **The open scan stays up to date (macOS).** While the app is open, it follows the changes macOS reports for the
   scanned folder. A few seconds after things settle, it reads only the folders that changed and updates the scan
   in the background: no rescan screen, and the folder you are in, the list and the Collector stay where they are.

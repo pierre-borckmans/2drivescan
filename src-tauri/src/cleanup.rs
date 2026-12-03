@@ -5,8 +5,10 @@
 //! Suggestions come from the scan that is open; nothing extra is read from
 //! disk. They are only suggestions: the user reviews them in the Collector,
 //! and anything removed goes to the Trash. Space that a tool manages itself
-//! (Docker's disk image, the Nix store, simulators) is never trashed: those
-//! suggestions show the command that frees it, for the user to run.
+//! (the Nix store, simulators) is never trashed: those suggestions show the
+//! command that frees it, for the user to run. Disk images of container and
+//! VM tools (Docker Desktop, OrbStack, ...) come from `vmimages`, which can
+//! tell what is inside and offers its own cleanups.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -89,7 +91,11 @@ const fn tool(key: &'static str, path: &'static str, command: &'static str) -> P
 
 const PYTHON_VENV: Rule = Rule::Holding(&[".venv", "venv"], "pyvenv.cfg");
 const CARGO_TARGET: Rule = Rule::NextTo("target", "Cargo.toml");
-const DOCKER_PRUNE: &str = "docker system prune";
+/// Docker's data in a folder (Linux without a VM): shows what takes the
+/// space. `docker system prune` would leave volumes, which are often most of
+/// it, so the app does not suggest it.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const DOCKER_DF: &str = "docker system df -v";
 #[cfg(not(windows))]
 const NIX_GC: &str = "nix-collect-garbage -d";
 
@@ -142,11 +148,6 @@ const PLACES: &[Place] = &[
         "simulators",
         "Library/Developer/CoreSimulator/Devices",
         "xcrun simctl delete unavailable",
-    ),
-    tool(
-        "docker",
-        "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
-        DOCKER_PRUNE,
     ),
     Place {
         key: "nix_store",
@@ -202,7 +203,6 @@ const PLACES: &[Place] = &[
         Rule::OldFiles(OLD_DOWNLOAD_DAYS),
     ),
     place("trash", "C:/$Recycle.Bin", Rule::Info),
-    tool("docker", "AppData/Local/Docker/wsl", DOCKER_PRUNE),
     tool("pnpm_store", "AppData/Local/pnpm/store", "pnpm store prune"),
     tool("uv_cache", "AppData/Local/uv/cache", "uv cache clean"),
     tool("go_build", "AppData/Local/go-build", "go clean -cache"),
@@ -248,7 +248,7 @@ const PLACES: &[Place] = &[
         Rule::OldFiles(OLD_DOWNLOAD_DAYS),
     ),
     place("trash", ".local/share/Trash", Rule::Info),
-    tool("docker", "/var/lib/docker", DOCKER_PRUNE),
+    tool("docker", "/var/lib/docker", DOCKER_DF),
     tool("nix_store", "/nix/store", NIX_GC),
     tool("homebrew", ".cache/Homebrew", "brew cleanup --prune=all"),
     tool("pnpm_store", ".local/share/pnpm/store", "pnpm store prune"),
@@ -302,6 +302,10 @@ pub struct Suggestion {
     pub command: Option<&'static str>,
     /// Belongs to developer tools.
     pub dev: bool,
+    /// A disk image of a container or VM tool (key `vm_image`): which tool.
+    /// `focus` is the image itself; the UI shows what is inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<crate::vmimages::Tool>,
 }
 
 fn resolve(home: Option<&Path>, path: &str) -> Option<PathBuf> {
@@ -367,6 +371,7 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
             folders: false,
             command: place.command,
             dev: place.dev,
+            tool: None,
         };
         let suggestion = match place.rule {
             Rule::Named(_) | Rule::NextTo(..) | Rule::Holding(..) => {
@@ -472,6 +477,30 @@ pub fn suggestions(tree: &Tree, home: Option<&Path>) -> Vec<Suggestion> {
             continue;
         }
         out.push(s);
+    }
+    if let Some(home) = home {
+        let specs = crate::vmimages::specs(home);
+        for (id, spec) in crate::vmimages::find_in_tree(tree, &specs) {
+            let size = tree.fair_size(id);
+            if size < MIN_SIZE {
+                continue;
+            }
+            out.push(Suggestion {
+                key: "vm_image",
+                focus: Some(id),
+                path: Some(tree.path_of(id).display().to_string()),
+                size,
+                reclaimable: None,
+                count: 1,
+                ids: Vec::new(),
+                truncated: false,
+                info: true,
+                folders: false,
+                command: None,
+                dev: true,
+                tool: Some(spec.tool),
+            });
+        }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.size));
     out
@@ -776,11 +805,15 @@ mod tests {
 
         let found = suggestions(&tree, Some(root));
         let get = |key: &str| found.iter().find(|s| s.key == key).unwrap();
-        let docker = get("docker");
-        assert_eq!(docker.command, Some("docker system prune"));
+        // Docker's disk image: shown with what is inside, no prune command
+        // (`docker system prune` leaves volumes).
+        let docker = get("vm_image");
+        assert_eq!(docker.tool, Some(crate::vmimages::Tool::DockerDesktop));
+        assert_eq!(docker.command, None);
         assert!(docker.info && docker.ids.is_empty() && docker.dev);
         assert!(docker.size >= BIG as u64 && docker.size < 100_000_000);
         assert_eq!(docker.count, 1);
+        assert_eq!(docker.focus, tree.find_path(&raw));
         let nix = get("nix_store");
         assert_eq!(nix.size, 9_000_000_000);
         assert_eq!(nix.command, Some("nix-collect-garbage -d"));

@@ -3365,3 +3365,129 @@ kbd {
   color: var(--text-3);
   font-size: 12px;
 }
+
+/* Disk images of container tools: status, cleanups and parts. */
+.vm-head {
+  margin: 2px 4px 10px;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.sugg-vm {
+  grid-column: 2;
+  margin-top: 6px;
+}
+
+.vm-status {
+  margin: 0 0 6px;
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.vm-status.warn {
+  color: var(--text-2);
+}
+
+.vm-status .icon {
+  width: 12px;
+  height: 12px;
+  vertical-align: -2px;
+}
+
+.vm-measured {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.vm-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.vm-offer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.vm-offer-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.vm-offer-text b {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.vm-offer-text code,
+.vm-copy code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-group + .vm-group {
+  margin-top: 6px;
+}
+
+.row.nested {
+  margin-left: 18px;
+}
+
+.row.has-cmd {
+  grid-template-columns: 26px minmax(0, 1fr) auto auto;
+}
+
+.btn.btn-sm.vm-copy {
+  height: 24px;
+  padding: 0 8px;
+  max-width: 180px;
+}
+
+.vm-names {
+  margin: 0 0 12px;
+  padding: 8px 10px 8px 26px;
+  max-height: 160px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--panel-strong);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.vm-names li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vm-names li.more {
+  list-style: none;
+  margin-left: -16px;
+  color: var(--text-3);
+  font-family: var(--font);
+}
+
+.vm-modal .sugg-cmd {
+  margin: 0 0 12px;
+}
