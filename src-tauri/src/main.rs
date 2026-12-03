@@ -11,7 +11,7 @@ mod trashbin;
 mod volumes;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,16 @@ struct ProgressEvent {
     measuring: bool,
     clones_done: u64,
     clones_total: u64,
+    /// What the scan does: "loading" the previous scan, reading the
+    /// "changes" history, "scanning", or "finishing" (hidden space, totals).
+    phase: &'static str,
 }
+
+const PHASE_LOADING: u8 = 0;
+const PHASE_CHANGES: u8 = 1;
+const PHASE_SCANNING: u8 = 2;
+const PHASE_FINISHING: u8 = 3;
+const PHASES: [&str; 4] = ["loading", "changes", "scanning", "finishing"];
 
 #[derive(Serialize, Clone)]
 struct DoneEvent {
@@ -214,14 +223,25 @@ fn node_path_of(state: &AppState, id: NodeId) -> CmdResult<PathBuf> {
 /// Replaces the open tree. Comparisons and duplicate searches on the old tree
 /// are dropped.
 fn set_tree(state: &AppState, tree: Option<Tree>) {
+    let old = replace_tree(state, tree);
+    drop(old);
+}
+
+/// Takes the open tree out of the app (as `set_tree(None)`) and returns it.
+fn take_tree(state: &AppState) -> Option<Tree> {
+    replace_tree(state, None)
+}
+
+fn replace_tree(state: &AppState, tree: Option<Tree>) -> Option<Tree> {
     live::stop(state);
     cancel_dup(state);
     state.tree_gen.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut c) = state.compare.write() {
         *c = None;
     }
-    if let Ok(mut slot) = state.tree.write() {
-        *slot = tree;
+    match state.tree.write() {
+        Ok(mut slot) => std::mem::replace(&mut *slot, tree),
+        Err(_) => None,
     }
 }
 
@@ -341,14 +361,33 @@ fn write_current(app: &AppHandle) {
     }
 }
 
-fn add_hidden_space(tree: &mut Tree, volume: Option<&Volume>) {
+/// Asks for the named parts of a volume's hidden space on another thread
+/// (`diskutil` takes most of a second), so it runs while a scan is read.
+fn hidden_parts_later(
+    volume: Option<&Volume>,
+) -> Option<std::thread::JoinHandle<Vec<(String, u64)>>> {
+    let v = volume?.clone();
+    std::thread::Builder::new()
+        .name("hidden-parts".into())
+        .spawn(move || volumes::hidden_parts(&v))
+        .ok()
+}
+
+fn add_hidden_space(
+    tree: &mut Tree,
+    volume: Option<&Volume>,
+    parts: Option<std::thread::JoinHandle<Vec<(String, u64)>>>,
+) {
     if let Some(v) = volume {
         let used = v.total.saturating_sub(v.available);
         // Clones counted more than once do not take that space on disk.
         let stats = tree.stats();
         let hidden = used.saturating_sub(stats.size.saturating_sub(stats.overlap));
         if hidden > 64 * 1024 * 1024 && hidden > used / 200 {
-            tree.add_hidden_space(hidden, &volumes::hidden_parts(v));
+            let parts = parts
+                .and_then(|p| p.join().ok())
+                .unwrap_or_else(|| volumes::hidden_parts(v));
+            tree.add_hidden_space(hidden, &parts);
         }
     }
 }
@@ -534,12 +573,13 @@ fn clear_saved_scans(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Sc
 fn open_saved(app: AppHandle, state: State<'_, AppState>, path: String) -> CmdResult<DoneEvent> {
     let root = volumes::normalize(&path)?;
     let file = scan_file(&app, &root).ok_or("no saved scan")?;
+    let volume = volumes::plan_for(&root).volume;
+    let parts = hidden_parts_later(volume.as_ref());
     let mut tree = store::load(&file).map_err(|e| format!("could not open the saved scan: {e}"))?;
     let elapsed_ms = store::read_summary(&file)
         .map(|s| s.elapsed_ms)
         .unwrap_or(0);
-    let volume = volumes::plan_for(&root).volume;
-    add_hidden_space(&mut tree, volume.as_ref());
+    add_hidden_space(&mut tree, volume.as_ref(), parts);
     let stats = tree.stats();
     let file_dates = tree.has_file_dates();
     state.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
@@ -588,12 +628,13 @@ fn start_scan(
             old.cancel();
         }
     }
-    // Free the previous tree right away; scans can be big.
-    set_tree(&state, None);
+    // The open scan leaves the app now. When it is a scan of this folder, the
+    // rescan starts from it instead of loading the saved copy again.
+    let open = take_tree(&state);
     std::thread::Builder::new()
         .name("scan-coordinator".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || run_scan(app, scan_id, root, plan, progress, full))
+        .spawn(move || run_scan(app, scan_id, root, plan, progress, full, open))
         .map_err(|e| e.to_string())?;
     Ok(scan_id)
 }
@@ -605,37 +646,24 @@ fn run_scan(
     plan: volumes::Plan,
     progress: Arc<Progress>,
     full: bool,
+    open: Option<Tree>,
 ) {
     let started = Instant::now();
-    let mut opts = plan.opts.clone();
-    if !full {
-        opts.previous = scan_file(&app, &root)
-            .filter(|f| f.exists())
-            .and_then(|f| store::load(&f).ok())
-            .filter(|t| t.root_path() == root)
-            .map(Arc::new);
-    }
-    // Ask the change history (macOS) which folders changed since the saved
-    // scan; when it cannot be trusted, every folder is checked instead.
-    let tracked = match history::prepare(&root, &mut opts) {
-        Ok(_) => true,
-        Err(reason) => {
-            if opts.previous.is_some() {
-                eprintln!("rescan without change history: {reason:?}");
-            }
-            false
-        }
-    };
-    let incremental = opts.previous.is_some();
-
+    // What the scan screen says while nothing is counted yet.
+    let phase = Arc::new(AtomicU8::new(PHASE_LOADING));
+    let incremental = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
     let ticker = {
         let app = app.clone();
         let progress = progress.clone();
         let finished = finished.clone();
+        let phase = phase.clone();
+        let incremental = incremental.clone();
         std::thread::spawn(move || {
             while !finished.load(Ordering::Relaxed) {
                 let s = progress.snapshot();
+                let incremental = incremental.load(Ordering::Relaxed);
+                let phase = PHASES[phase.load(Ordering::Relaxed) as usize];
                 let _ = app.emit(
                     "scan-progress",
                     ProgressEvent {
@@ -651,6 +679,7 @@ fn run_scan(
                         measuring: s.measuring,
                         clones_done: s.clones_done,
                         clones_total: s.clones_total,
+                        phase,
                     },
                 );
                 std::thread::sleep(Duration::from_millis(90));
@@ -658,10 +687,42 @@ fn run_scan(
         })
     };
 
+    // The named parts of hidden space come from diskutil: ask meanwhile.
+    let parts = hidden_parts_later(plan.volume.as_ref());
+    let mut opts = plan.opts.clone();
+    if !full {
+        // The open scan of this folder (kept up to date while it was open)
+        // is newer than the saved copy and needs no loading.
+        let open = open.filter(|t| t.root_path() == root && t.is_complete());
+        opts.previous = match open {
+            Some(t) => Some(Arc::new(t)),
+            None => scan_file(&app, &root)
+                .filter(|f| f.exists())
+                .and_then(|f| store::load(&f).ok())
+                .filter(|t| t.root_path() == root)
+                .map(Arc::new),
+        };
+    } else {
+        drop(open);
+    }
+    incremental.store(opts.previous.is_some(), Ordering::Relaxed);
+    phase.store(PHASE_CHANGES, Ordering::Relaxed);
+    // Ask the change history (macOS) which folders changed since the saved
+    // scan; when it cannot be trusted, every folder is checked instead.
+    let tracked = match history::prepare(&root, &mut opts) {
+        Ok(_) => true,
+        Err(reason) => {
+            if opts.previous.is_some() {
+                eprintln!("rescan without change history: {reason:?}");
+            }
+            false
+        }
+    };
+    phase.store(PHASE_SCANNING, Ordering::Relaxed);
+
     let result = scan_core::scan(&root, &opts, &progress);
+    phase.store(PHASE_FINISHING, Ordering::Relaxed);
     drop(opts); // Free the previous scan before keeping the new one.
-    finished.store(true, Ordering::Relaxed);
-    let _ = ticker.join();
 
     let state = app.state::<AppState>();
     let is_current = state
@@ -670,12 +731,16 @@ fn run_scan(
         .map(|a| matches!(&*a, Some((id, _)) if *id == scan_id))
         .unwrap_or(false);
     if !is_current {
+        finished.store(true, Ordering::Relaxed);
+        let _ = ticker.join();
         return; // Superseded by a newer scan.
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(mut tree) if tree.is_complete() => {
-            add_hidden_space(&mut tree, plan.volume.as_ref());
+            add_hidden_space(&mut tree, plan.volume.as_ref(), parts);
+            finished.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
             let stats = tree.stats();
             state.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
             let previous_ms = previous_after_save(&app, &root, stats.scanned_at_ms);
@@ -705,6 +770,8 @@ fn run_scan(
             live::start(&app);
         }
         Ok(partial) => {
+            finished.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
             // Stopped early: keep what was read so the next scan continues.
             save_scan(&app, &partial, elapsed_ms);
             drop(partial);
@@ -721,6 +788,8 @@ fn run_scan(
             );
         }
         Err(err) => {
+            finished.store(true, Ordering::Relaxed);
+            let _ = ticker.join();
             if let Ok(mut a) = state.active.lock() {
                 *a = None;
             }

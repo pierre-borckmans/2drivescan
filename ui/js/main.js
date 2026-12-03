@@ -482,11 +482,15 @@ async function openSaved(path, label) {
   state.scanPath = path;
   state.scanLabel = label || path;
   state.scanId = null;
+  // Loading a large saved scan takes a moment: say so.
+  renderScan({ opening: true });
+  setScreen('scan');
   try {
     const d = await api.openSaved(path);
     onDone(d, true);
   } catch (e) {
     toast(errText(e), 'err');
+    showHome();
   }
 }
 
@@ -497,7 +501,7 @@ function showHome() {
 
 // ------------------------------------------------------------------ scanning
 
-function renderScan() {
+function renderScan({ opening = false } = {}) {
   $('#screen-scan').innerHTML = `
     <div class="scan">
       <div class="radar">
@@ -508,16 +512,16 @@ function renderScan() {
         <div class="ring r3"></div>
         <div class="core"><div><div class="core-size" id="sc-bytes">0 B</div><div class="core-label">${esc(t('found'))}</div></div></div>
       </div>
-      <div class="scan-title">${esc(t('scanning'))} ${esc(state.scanLabel)}<small>${esc(state.scanPath)}</small></div>
-      <div class="scan-stats">
+      <div class="scan-title">${esc(t(opening ? 'opening' : 'scanning'))} ${esc(state.scanLabel)}<small>${esc(state.scanPath)}</small></div>
+      <div class="scan-stats"${opening ? ' hidden' : ''}>
         <div class="stat glass"><div class="stat-value" id="sc-files">0</div><div class="stat-label">${esc(t('files'))}</div></div>
         <div class="stat glass"><div class="stat-value" id="sc-dirs">0</div><div class="stat-label">${esc(t('folders'))}</div></div>
         <div class="stat glass"><div class="stat-value" id="sc-time">0 s</div><div class="stat-label">${esc(t('elapsed'))}</div></div>
       </div>
       <div class="scan-reused" id="sc-reused" hidden>${icon('bolt')}<span class="reused-text"></span></div>
-      <div class="scan-path" id="sc-path">${esc(t('preparing'))}</div>
-      <button class="btn" id="sc-cancel" type="button">${icon('x')} ${esc(t('cancel'))}</button>
-      <p class="scan-hint">${esc(t('scan_resume_hint'))}</p>
+      <div class="scan-path" id="sc-path">${esc(t(opening ? 'phase_opening' : 'preparing'))}</div>
+      <button class="btn" id="sc-cancel" type="button"${opening ? ' hidden' : ''}>${icon('x')} ${esc(t('cancel'))}</button>
+      <p class="scan-hint"${opening ? ' hidden' : ''}>${esc(t('scan_resume_hint'))}</p>
     </div>`;
   $('#sc-cancel').addEventListener('click', () => api.cancelScan());
 }
@@ -537,6 +541,9 @@ async function startScan(path, label, { full = false } = {}) {
   }
 }
 
+// What the scan screen says while a step counts nothing (see ProgressEvent).
+const PHASE_TEXT = { loading: 'phase_loading', changes: 'phase_changes', finishing: 'phase_finishing' };
+
 function onProgress(p) {
   if (document.body.dataset.screen !== 'scan') return;
   if (state.scanId != null && p.scan_id !== state.scanId) return;
@@ -548,7 +555,8 @@ function onProgress(p) {
     // After the walk: mapping where APFS clones share blocks (macOS).
     const pct = p.clones_total ? Math.floor((p.clones_done / p.clones_total) * 100) : 0;
     $('#sc-path').textContent = t('measuring_clones', { pct });
-  } else if (p.current) $('#sc-path').textContent = truncateMiddle(p.current, 96);
+  } else if (PHASE_TEXT[p.phase]) $('#sc-path').textContent = t(PHASE_TEXT[p.phase]);
+  else if (p.current) $('#sc-path').textContent = truncateMiddle(p.current, 96);
   const reused = $('#sc-reused');
   if (reused && p.incremental) {
     reused.hidden = false;

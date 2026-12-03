@@ -727,6 +727,8 @@ export function createMock() {
           measuring: f >= 0.9 && f < 1,
           clones_done: Math.round(Math.max(0, f - 0.9) * 10 * 12),
           clones_total: 12,
+          // Like the app: a rescan first loads the previous scan.
+          phase: incremental && f < 0.15 ? 'loading' : 'scanning',
         });
         if (f >= 1) {
           clearInterval(timer);

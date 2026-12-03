@@ -5,6 +5,10 @@ the Dutch version lives in `CHANGELOG.nl.md`.
 
 ## Unreleased
 
+- **Quicker rescans and opening, with every step shown.** Rescanning the open scan starts from it instead of
+  loading the saved copy again (about 1.7 s less on a full disk), and the scan screen now says when it loads the
+  previous scan, reads what changed and finishes up, instead of sitting at zero. Opening a saved scan shows a
+  loading screen, and the volume details that come from `diskutil` are read while the scan loads.
 - **The open scan stays up to date (macOS).** While the app is open, it follows the changes macOS reports for the
   scanned folder. A few seconds after things settle, it reads only the folders that changed and updates the scan
   in the background: no rescan screen, and the folder you are in, the list and the Collector stay where they are.

@@ -4,6 +4,11 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **Sneller opnieuw scannen en openen, met elke stap zichtbaar.** Een open scan opnieuw scannen begint vanaf die
+  scan in plaats van de bewaarde kopie opnieuw te laden (zo'n 1,7 s minder op een volle schijf), en het scanscherm
+  zegt nu wanneer het de vorige scan laadt, leest wat er veranderde en afrondt, in plaats van op nul te blijven
+  staan. Een bewaarde scan openen toont een laadscherm, en de volumegegevens van `diskutil` worden gelezen terwijl
+  de scan laadt.
 - **De open scan blijft actueel (macOS).** Zolang de app open is, volgt hij de wijzigingen die macOS meldt voor
   de gescande map. Een paar seconden nadat het rustig wordt, leest hij alleen de gewijzigde mappen en werkt hij de
   scan op de achtergrond bij: geen scanscherm, en de map waarin je zit, de lijst en de verzamelbak blijven waar
