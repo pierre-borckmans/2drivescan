@@ -271,7 +271,15 @@ const PAGE_RENDER = {
           )
           .join('')
       : `<div class="set-row"><div class="set-label"><span>${esc(t('set_excluded_none'))}</span></div></div>`;
+    // Only where the app can watch folders for changes (macOS).
+    const live = hooks.info().live_refresh
+      ? `<div class="set-group">
+        <div class="set-group-title">${esc(t('set_live_title'))}</div>
+        <div class="set-card">${row(t('set_live'), t('set_live_hint'), toggle('liveRefresh', getPref('liveRefresh') === 'on'))}</div>
+      </div>`
+      : '';
     return `
+      ${live}
       <div class="set-group">
         <div class="set-group-title">${esc(t('set_excluded'))}</div>
         <div class="set-card">

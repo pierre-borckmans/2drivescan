@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::category::{Category, CATEGORY_COUNT};
 use crate::history::HistoryMark;
-use crate::sharing::Sharing;
+use crate::sharing::{Extents, Sharing};
 
 pub type NodeId = u32;
 pub const NO_PARENT: NodeId = u32::MAX;
@@ -353,7 +353,7 @@ pub struct Tree {
     root_path: PathBuf,
     pub(crate) nodes: Vec<Node>,
     pub(crate) unreadable_dirs: u64,
-    hidden: u64,
+    pub(crate) hidden: u64,
     /// When the scan started, in nanoseconds since the Unix epoch.
     pub(crate) scanned_at: i64,
     /// The scan ran to the end (it was not cancelled). Unreadable or
@@ -365,27 +365,30 @@ pub struct Tree {
     /// Folders the scan was told to skip.
     excluded: Vec<PathBuf>,
     /// Where the file system's change history stood when the scan started.
-    history: Option<HistoryMark>,
+    pub(crate) history: Option<HistoryMark>,
     /// The scan asked every file whether it shares blocks with clones (macOS).
     /// Folders of a scan that did not are never reused, or their clones
     /// would stay counted at full size.
     clone_aware: bool,
     /// Files that share blocks with other files (APFS clones). Most files do
     /// not, so this is a side map rather than a field of every node.
-    clones: IdMap<CloneInfo>,
+    pub(crate) clones: IdMap<CloneInfo>,
     /// Shared bytes below each folder that has any (sum of [`CloneInfo::shared`]).
-    shared_dirs: IdMap<u64>,
+    pub(crate) shared_dirs: IdMap<u64>,
     /// Where clones share blocks, when the scan mapped them (macOS). Without
     /// it, the overlap of changed clones is estimated.
-    sharing: Option<Sharing>,
+    pub(crate) sharing: Option<Sharing>,
     /// Clone bytes counted more than once in the total, and whether that
     /// includes an estimate.
-    overlap: Overlap,
+    pub(crate) overlap: Overlap,
+    /// Where the mapped clones have their blocks, so refreshing the scan maps
+    /// only files that are new or changed. Not saved.
+    pub(crate) extents: Extents,
 }
 
 /// Clone bytes counted more than once (see [`Tree::overlap`]).
 #[derive(Debug, Default)]
-struct Overlap {
+pub(crate) struct Overlap {
     total: u64,
     estimated: bool,
     /// Per folder: the part of `total` among the files below it.
@@ -502,6 +505,7 @@ impl Tree {
             shared_dirs: IdMap::default(),
             sharing: None,
             overlap: Overlap::default(),
+            extents: Extents::default(),
         }
     }
 
@@ -540,7 +544,8 @@ impl Tree {
     /// or another system).
     pub fn map_clones(&mut self, progress: &crate::scanner::Progress) -> bool {
         match crate::sharing::measure(self, progress) {
-            Some(sharing) => {
+            Some((sharing, extents)) => {
+                self.extents = extents;
                 self.set_sharing(Some(sharing));
                 true
             }
@@ -615,7 +620,7 @@ impl Tree {
         self.estimate_overlap().total
     }
 
-    fn compute_overlap(&self) -> Overlap {
+    pub(crate) fn compute_overlap(&self) -> Overlap {
         match &self.sharing {
             Some(sharing) if !self.clones.is_empty() => self.exact_overlap(sharing),
             _ => self.estimate_overlap(),
@@ -1635,6 +1640,46 @@ impl Tree {
         self.sort_children(0);
     }
 
+    /// Sets the hidden space to `bytes`, split as [`Tree::add_hidden_space`]
+    /// does. Hidden-space nodes that keep their name keep their id; 0 removes
+    /// them all. For keeping an open scan up to date.
+    pub fn set_hidden_space(&mut self, bytes: u64, parts: &[(String, u64)]) {
+        let mut want: Vec<(&str, u64)> = Vec::new();
+        let mut left = bytes;
+        for (name, size) in parts {
+            let size = (*size).min(left);
+            if size == 0 || name.is_empty() || name == HIDDEN_SPACE {
+                continue;
+            }
+            want.push((name, size));
+            left -= size;
+        }
+        if left > 0 {
+            want.push((HIDDEN_SPACE, left));
+        }
+        let mut old: HashMap<Box<str>, NodeId> = self.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| self.nodes[c as usize].kind == Kind::Hidden)
+            .map(|c| (self.nodes[c as usize].name.clone(), c))
+            .collect();
+        for (name, size) in want {
+            match old.remove(name) {
+                Some(id) => self.nodes[id as usize].size = size,
+                None => self.push_hidden(name, size),
+            }
+        }
+        for (_, id) in old {
+            self.nodes[id as usize].removed = true;
+            self.nodes[0].children.retain(|&c| c != id);
+        }
+        let root = &mut self.nodes[0];
+        root.size = root.size.saturating_sub(self.hidden) + bytes;
+        self.hidden = bytes;
+        self.sort_children(0);
+    }
+
     fn push_hidden(&mut self, name: &str, size: u64) {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(Node {
@@ -1654,7 +1699,7 @@ impl Tree {
         self.nodes[0].children.push(id);
     }
 
-    fn sort_children(&mut self, id: NodeId) {
+    pub(crate) fn sort_children(&mut self, id: NodeId) {
         let mut children = std::mem::take(&mut self.nodes[id as usize].children);
         children.sort_by_key(|&c| Reverse(self.nodes[c as usize].size));
         self.nodes[id as usize].children = children;

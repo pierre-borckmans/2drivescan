@@ -38,11 +38,11 @@ use crate::tree::{dominant, CloneInfo, CloneMark, IdMap, Kind, Node, NodeId, Tre
 
 /// Files at least this big are re-measured even inside unchanged folders:
 /// databases, disk images and logs grow without touching their folder.
-const REMEASURE_FROM: u64 = 16 * 1024 * 1024;
+pub(crate) const REMEASURE_FROM: u64 = 16 * 1024 * 1024;
 
 /// Folders modified this close to the previous scan are read again, because
 /// some file systems store modification times with a 1–2 second precision.
-const MTIME_SLACK_NS: i64 = 2_000_000_000;
+pub(crate) const MTIME_SLACK_NS: i64 = 2_000_000_000;
 
 /// Options that control what the scanner descends into.
 #[derive(Clone, Debug, Default)]
@@ -158,30 +158,30 @@ impl std::fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-struct FileTmp {
-    name: Box<str>,
-    size: u64,
-    kind: Kind,
-    category: Category,
+pub(crate) struct FileTmp {
+    pub name: Box<str>,
+    pub size: u64,
+    pub kind: Kind,
+    pub category: Category,
     /// Modification time in nanoseconds since the Unix epoch; 0 when unknown.
-    mtime: i64,
+    pub mtime: i64,
 }
 
-struct DirTmp {
-    name: Box<str>,
-    size: u64,
+pub(crate) struct DirTmp {
+    pub name: Box<str>,
+    pub size: u64,
     items: u64,
-    mtime: i64,
-    unreadable: bool,
-    complete: bool,
+    pub mtime: i64,
+    pub unreadable: bool,
+    pub complete: bool,
     cats: [u64; CATEGORY_COUNT],
-    files: Vec<FileTmp>,
+    pub files: Vec<FileTmp>,
     dirs: Vec<DirTmp>,
     /// Nodes in this subtree, the folder itself included.
-    nodes: usize,
+    pub nodes: usize,
     /// Clone information of files, by index in `files`. [`CloneMark::Of`]
     /// holds an index in `files` too until the tree is flattened.
-    clones: Vec<(u32, CloneInfo)>,
+    pub clones: Vec<(u32, CloneInfo)>,
 }
 
 impl DirTmp {
@@ -306,15 +306,15 @@ impl DirTmp {
 }
 
 /// A subfolder waiting to be scanned.
-struct Pending {
-    path: PathBuf,
-    name: Box<str>,
-    size: u64,
-    mtime: i64,
-    previous: Option<NodeId>,
+pub(crate) struct Pending {
+    pub path: PathBuf,
+    pub name: Box<str>,
+    pub size: u64,
+    pub mtime: i64,
+    pub previous: Option<NodeId>,
 }
 
-struct Ctx<'a> {
+pub(crate) struct Ctx<'a> {
     opts: &'a ScanOptions,
     progress: &'a Progress,
     previous: Option<&'a Tree>,
@@ -326,12 +326,27 @@ struct Ctx<'a> {
     inodes: [Mutex<HashSet<(u64, u64)>>; 16],
 }
 
-impl Ctx<'_> {
-    fn excluded(&self, path: &Path) -> bool {
+impl<'a> Ctx<'a> {
+    /// A context for reading single folders and new subtrees without a
+    /// previous scan (refreshing an open scan, see [`crate::live`]).
+    pub(crate) fn plain(opts: &'a ScanOptions, progress: &'a Progress, readers: usize) -> Self {
+        Ctx {
+            opts,
+            progress,
+            previous: None,
+            changes: None,
+            unreadable: AtomicU64::new(0),
+            readers: Slots::new(readers),
+            #[cfg(unix)]
+            inodes: Default::default(),
+        }
+    }
+
+    pub(crate) fn excluded(&self, path: &Path) -> bool {
         self.opts.excluded.iter().any(|e| e == path)
     }
 
-    fn device_allowed(&self, dev: u64) -> bool {
+    pub(crate) fn device_allowed(&self, dev: u64) -> bool {
         if cfg!(unix) {
             match &self.opts.allowed_devices {
                 Some(devs) => devs.contains(&dev),
@@ -384,7 +399,7 @@ fn file_kind(kind: EntryKind) -> Kind {
     }
 }
 
-fn scan_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
+pub(crate) fn scan_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     if ctx.progress.is_cancelled() {
         return DirTmp::new(job.name, job.size, job.mtime);
     }
@@ -412,17 +427,38 @@ fn scan_checked(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
 
 /// Reads a folder from disk.
 fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
-    let mut dir = DirTmp::new(job.name, job.size, job.mtime);
+    match list_folder(&job, ctx) {
+        Ok((mut dir, subdirs)) => {
+            dir.name = job.name;
+            finish(dir, subdirs, ctx)
+        }
+        Err(dir) => {
+            let mut dir = *dir;
+            dir.name = job.name;
+            dir
+        }
+    }
+}
+
+/// Reads the entries of one folder without descending: its files (with
+/// clone information) in the returned folder, its subfolders as jobs. When
+/// it cannot be listed the folder comes back empty, marked unreadable unless
+/// it is a cloud-only folder.
+pub(crate) fn list_folder(
+    job: &Pending,
+    ctx: &Ctx<'_>,
+) -> Result<(DirTmp, Vec<Pending>), Box<DirTmp>> {
+    let mut dir = DirTmp::new(Box::from(""), job.size, job.mtime);
     let listing = match ctx.readers.run(|| listing::list_dir(&job.path)) {
         Ok(l) => l,
         Err(ListError::Unreadable) => {
             dir.unreadable = true;
             ctx.unreadable.fetch_add(1, Ordering::Relaxed);
             ctx.progress.errors.fetch_add(1, Ordering::Relaxed);
-            return dir;
+            return Err(Box::new(dir));
         }
         // Not on this computer; nothing to count, check again next time.
-        Err(ListError::CloudOnly) => return dir,
+        Err(ListError::CloudOnly) => return Err(Box::new(dir)),
     };
     if listing.errors > 0 {
         ctx.progress
@@ -497,7 +533,7 @@ fn read_dir(job: Pending, ctx: &Ctx<'_>) -> DirTmp {
     }
     ctx.progress.files.fetch_add(count, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-    finish(dir, subdirs, ctx)
+    Ok((dir, subdirs))
 }
 
 /// Takes a folder over from the previous scan. Returns None when the folder
@@ -843,7 +879,7 @@ const PARALLEL_FLATTEN: usize = 8192;
 /// slots and starts at node `id`: the folder, its files, then the subtree of
 /// each subfolder. Subtrees are independent, so large ones are written in
 /// parallel. Returns the clone information of the files, by node id.
-fn fill(
+pub(crate) fn fill(
     dir: DirTmp,
     id: NodeId,
     parent: NodeId,
@@ -1070,7 +1106,13 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> Result<Tree
         } else {
             None
         };
-        tree.set_sharing(sharing);
+        match sharing {
+            Some((sharing, extents)) => {
+                tree.extents = extents;
+                tree.set_sharing(Some(sharing));
+            }
+            None => tree.set_sharing(None),
+        }
         tree
     }))
 }

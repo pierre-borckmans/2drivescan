@@ -149,7 +149,7 @@ impl Changes {
 
 /// Saved scans older than this are rescanned without history: the system
 /// keeps a limited amount of it.
-const MAX_AGE_NS: i64 = 30 * 24 * 3600 * 1_000_000_000;
+pub(crate) const MAX_AGE_NS: i64 = 30 * 24 * 3600 * 1_000_000_000;
 
 /// More changed folders than this: give up on the history.
 const MAX_FOLDERS: usize = 2_000_000;
@@ -250,6 +250,27 @@ pub fn prepare(root: &Path, opts: &mut ScanOptions) -> Result<usize, Fallback> {
     Ok(folders)
 }
 
+/// The folders under `root` that changed after event `since`, read from the
+/// stored history: changed folders, and folders below which anything may
+/// have changed. Used when a live stream dropped events (its own queue ran
+/// over), since the stored history usually still has them. Takes the current
+/// event id first, so every change up to the returned id is in the result.
+pub fn folders_since(
+    root: &Path,
+    since: u64,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, u64), Fallback> {
+    let now = sys::current_event_id().ok_or(Fallback::Unsupported)?;
+    if now < since {
+        return Err(Fallback::IdsWrapped);
+    }
+    let events = sys::history(root, since)?;
+    let (dirty, deep) = classify(root, &events)?;
+    if dirty.len() > MAX_FOLDERS || deep.len() > MAX_DEEP {
+        return Err(Fallback::TooManyChanges);
+    }
+    Ok((dirty, deep, now))
+}
+
 /// One event as reported by the system: a folder and what happened.
 #[derive(Clone, Debug)]
 pub(crate) struct Event {
@@ -258,12 +279,12 @@ pub(crate) struct Event {
 }
 
 // FSEvents event flags (CoreServices/FSEvents.h).
-const MUST_SCAN_SUBDIRS: u32 = 0x01;
-const USER_DROPPED: u32 = 0x02;
-const KERNEL_DROPPED: u32 = 0x04;
-const IDS_WRAPPED: u32 = 0x08;
-const HISTORY_DONE: u32 = 0x10;
-const ROOT_CHANGED: u32 = 0x20;
+pub(crate) const MUST_SCAN_SUBDIRS: u32 = 0x01;
+pub(crate) const USER_DROPPED: u32 = 0x02;
+pub(crate) const KERNEL_DROPPED: u32 = 0x04;
+pub(crate) const IDS_WRAPPED: u32 = 0x08;
+pub(crate) const HISTORY_DONE: u32 = 0x10;
+pub(crate) const ROOT_CHANGED: u32 = 0x20;
 
 /// Where the system volume's data lives; folders like /Users are firmlinks
 /// to it, and events may be reported under either path.
@@ -272,7 +293,7 @@ const DATA_VOLUME: &str = "/System/Volumes/Data";
 /// Places an event path inside `root`. Paths on the data volume are mapped to
 /// their firmlinked place (/System/Volumes/Data/Users → /Users), unless the
 /// scan itself is of a folder under /System/Volumes/Data.
-fn place(root: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn place(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = match path.strip_prefix(DATA_VOLUME) {
         Ok(rest) if !root.starts_with(DATA_VOLUME) => Path::new("/").join(rest),
         _ => path.to_path_buf(),

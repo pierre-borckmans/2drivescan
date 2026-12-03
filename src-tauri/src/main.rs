@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cleanup;
+mod live;
 mod protect;
 // Only macOS reads snapshots; elsewhere the module just returns nothing.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -52,6 +53,8 @@ struct AppState {
     quitting: AtomicBool,
     /// Update found by `check_update`, installed by `install_update`.
     pending_update: Mutex<Option<Update>>,
+    /// Keeping the open scan up to date (see `live`).
+    live: live::LiveState,
 }
 
 #[derive(Serialize)]
@@ -76,6 +79,8 @@ struct AppInfo {
     home: Option<String>,
     /// macOS only: whether Full Disk Access is on (None when unknown).
     full_disk_access: Option<bool>,
+    /// The open scan can be kept up to date while the app runs (macOS).
+    live_refresh: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -208,6 +213,7 @@ fn node_path_of(state: &AppState, id: NodeId) -> CmdResult<PathBuf> {
 /// Replaces the open tree. Comparisons and duplicate searches on the old tree
 /// are dropped.
 fn set_tree(state: &AppState, tree: Option<Tree>) {
+    live::stop(state);
     cancel_dup(state);
     state.tree_gen.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut c) = state.compare.write() {
@@ -330,6 +336,7 @@ fn write_current(app: &AppHandle) {
     };
     if let Some(tree) = guard.as_ref() {
         write_scan(app, tree, state.elapsed_ms.load(Ordering::Relaxed));
+        live::saved(&state);
     }
 }
 
@@ -429,6 +436,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         arch: std::env::consts::ARCH,
         full_disk_access: volumes::full_disk_access(home.as_deref()),
         home: home.map(|p| p.display().to_string()),
+        live_refresh: scan_core::Watcher::supported(),
     }
 }
 
@@ -535,6 +543,7 @@ fn open_saved(app: AppHandle, state: State<'_, AppState>, path: String) -> CmdRe
     let file_dates = tree.has_file_dates();
     state.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
     set_tree(&state, Some(tree));
+    live::start(&app);
     Ok(DoneEvent {
         scan_id: 0,
         stats,
@@ -692,6 +701,7 @@ fn run_scan(
             );
             write_current(&app);
             drop(saving);
+            live::start(&app);
         }
         Ok(partial) => {
             // Stopped early: keep what was read so the next scan continues.
@@ -1211,6 +1221,8 @@ async fn trash_nodes(
     state: State<'_, AppState>,
     ids: Vec<NodeId>,
 ) -> CmdResult<TrashReport> {
+    // No refresh of the open scan meanwhile.
+    let _trashing = live::trashing(&state);
     // Resolve paths first (read lock), then trash, then update the tree.
     let targets: Vec<(NodeId, String, PathBuf)> = with_tree(&state, |t| {
         let covered = covered_ids(t, &ids);
@@ -1328,6 +1340,9 @@ fn main() {
             trash_nodes,
             check_update,
             install_update,
+            live::set_live_refresh,
+            live::refresh_now,
+            live::live_status,
         ])
         .on_window_event(|window, event| {
             // Closing the window during a scan: save its progress first.
@@ -1340,11 +1355,17 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while starting 2DriveScan")
         .run(|app, event| {
-            // Quitting from the menu (⌘Q) during a scan: same as closing.
-            if let RunEvent::ExitRequested { api, .. } = event {
-                if defer_quit_for_scan(app) {
-                    api.prevent_exit();
+            match event {
+                // Quitting from the menu (⌘Q) during a scan: same as closing.
+                RunEvent::ExitRequested { api, .. } => {
+                    if defer_quit_for_scan(app) {
+                        api.prevent_exit();
+                    }
                 }
+                // A refreshed scan not saved yet is saved now, so the next
+                // start begins from it.
+                RunEvent::Exit => live::save_pending(app),
+                _ => {}
             }
         });
 }

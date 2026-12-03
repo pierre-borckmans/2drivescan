@@ -48,7 +48,12 @@ const state = {
   rows: new Map(),
   saved: new Map(),
   navToken: 0,
+  // Token of a folder view being fetched (0: none).
+  navigating: 0,
   panelToken: 0,
+  // Keeping the open scan up to date: the backend's last status
+  // ({state: 'idle' | 'updating' | 'stale'}), null when not watching.
+  live: null,
 };
 
 let chart = null;
@@ -240,6 +245,9 @@ function applyPref(name, value) {
       break;
     case 'motion':
       applyMotion();
+      break;
+    case 'liveRefresh':
+      api.setLiveRefresh(value === 'on').catch((e) => toast(errText(e), 'err'));
       break;
   }
 }
@@ -1073,7 +1081,8 @@ function renderStatus() {
   const summary = changed_folders != null
     ? t('updated_summary', { files: count(stats.files), n: count(changed_folders), time: duration(elapsed_ms) })
     : t('scanned_summary', { files: count(stats.files), time: duration(elapsed_ms) });
-  let html = saved
+  let html = `<span id="live-slot" class="live-slot">${liveStatusHtml()}</span>`;
+  html += saved
     ? `<span>${esc(t('saved_summary', { files: count(stats.files), when: new Date(stats.scanned_at_ms).toLocaleString(lang(), { dateStyle: 'medium', timeStyle: 'short' }) }))}</span>`
     : `<span>${esc(summary)}</span>`;
   if (stats.unreadable > 0) {
@@ -1091,6 +1100,102 @@ function renderStatus() {
   } else html += `<span class="tip">${esc(t('shortcuts'))}</span>`;
   el.innerHTML = html;
   $('#fda')?.addEventListener('click', () => api.openExternal(FDA_URL).catch((e) => toast(errText(e), 'err')));
+  bindLiveStatus();
+}
+
+// ------------------------------------------------------------------ live updates
+
+// "Updating…" stays up at least this long, so a quick refresh does not flicker.
+const LIVE_MIN_UPDATING_MS = 700;
+let liveUpdatingSince = 0;
+let liveTimer = 0;
+
+/** Status of keeping the open scan up to date, from the backend. */
+function onLiveStatus(s) {
+  clearTimeout(liveTimer);
+  const next = s && s.state !== 'off' ? s : null;
+  if (next?.state === 'updating') liveUpdatingSince = Date.now();
+  else if (state.live?.state === 'updating' && next) {
+    const left = LIVE_MIN_UPDATING_MS - (Date.now() - liveUpdatingSince);
+    if (left > 0) {
+      liveTimer = setTimeout(() => onLiveStatus(s), left);
+      return;
+    }
+  }
+  state.live = next;
+  renderLiveStatus();
+}
+
+function liveStatusHtml() {
+  const s = state.live;
+  if (!s || !state.result) return '';
+  if (s.state === 'stale') {
+    return `<span class="live-status stale" title="${esc(t('live_stale_hint'))}">${icon('warn')}${esc(t('live_stale'))}</span><button class="status-link" id="live-refresh" type="button">${esc(t('live_refresh'))}</button>`;
+  }
+  const updating = s.state === 'updating';
+  return `<span class="live-status${updating ? ' updating' : ''}" title="${esc(t('live_hint'))}"><i class="live-dot"></i>${esc(t(updating ? 'live_updating' : 'live_idle'))}</span>`;
+}
+
+function renderLiveStatus() {
+  const slot = $('#live-slot');
+  if (!slot) return;
+  slot.innerHTML = liveStatusHtml();
+  bindLiveStatus();
+}
+
+function bindLiveStatus() {
+  $('#live-refresh')?.addEventListener('click', () => {
+    // Checks every folder in the background; without a watcher, rescan.
+    api.refreshNow().catch(() => rescanCurrent());
+  });
+}
+
+/** The open scan was brought up to date in the background. */
+async function onRefreshed(d) {
+  if (!state.result) return;
+  // Changed in place, so what was loaded for this scan stays valid.
+  state.result.stats = d.stats;
+  if (d.volume) state.result.volume = d.volume;
+  if (document.body.dataset.screen !== 'result' || !chart) return;
+  state.suggest = null;
+  renderUsage();
+  renderStatus();
+  await refreshView();
+  resolveCollector();
+}
+
+/**
+ * Fetches the open folder again without animation, keeping the list where it
+ * was scrolled to. When the folder is gone, the nearest folder above it.
+ */
+async function refreshView() {
+  // The user is moving to another folder: that view comes fresh anyway.
+  if (state.navigating) return;
+  const token = ++state.navToken;
+  const ids = (state.view?.crumbs || []).map((c) => c.id).reverse();
+  if (!ids.length) ids.push(state.focusId);
+  for (const id of ids) {
+    let view;
+    try {
+      view = await api.getView(id, rings());
+    } catch {
+      continue;
+    }
+    if (token !== state.navToken) return;
+    const body = $('#p-body');
+    const scroll = body ? body.scrollTop : 0;
+    state.focusId = id;
+    state.view = view;
+    chart.setData(view.root, 'none');
+    hideTooltip();
+    renderCrumbs();
+    renderCenter();
+    renderPanelHead();
+    $('#btn-up').disabled = id === state.rootId;
+    await refreshPanel();
+    if (body && $('#p-body') === body) body.scrollTop = scroll;
+    return;
+  }
 }
 
 // ------------------------------------------------------------------ navigation
@@ -1098,12 +1203,15 @@ function renderStatus() {
 async function navigate(id, mode = 'pop', anchorId = null) {
   const token = ++state.navToken;
   let view;
+  state.navigating = token;
   try {
     view = await api.getView(id, mode === 'out' ? rings() + 1 : rings());
   } catch (e) {
     if (id !== state.rootId) return navigate(state.rootId, 'pop');
     toast(errText(e), 'err');
     return;
+  } finally {
+    if (state.navigating === token) state.navigating = 0;
   }
   if (token !== state.navToken) return;
   state.focusId = id;
@@ -2183,6 +2291,10 @@ async function init() {
   await listen('update-progress', onUpdateProgress);
   await listen('dup-progress', onDupProgress);
   await listen('dup-done', onDupDone);
+  await listen('live-status', onLiveStatus);
+  await listen('scan-refreshed', onRefreshed);
+  // Keep scans up to date (macOS): tell the backend the setting.
+  if (state.info.live_refresh) api.setLiveRefresh(getPref('liveRefresh') === 'on').catch(() => {});
   matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', (ev) => {
     if (getPref('theme') === 'system') applyTheme(ev.matches ? 'light' : 'dark');
   });

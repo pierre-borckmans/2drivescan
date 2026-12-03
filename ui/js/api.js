@@ -51,4 +51,7 @@ export const api = {
   trashNodes: (ids) => invoke('trash_nodes', { ids }),
   checkUpdate: () => invoke('check_update'),
   installUpdate: () => invoke('install_update'),
+  setLiveRefresh: (enabled) => invoke('set_live_refresh', { enabled }),
+  refreshNow: () => invoke('refresh_now'),
+  liveStatus: () => invoke('live_status'),
 };

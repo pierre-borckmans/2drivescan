@@ -24,6 +24,8 @@
 //! smaller than 1 MiB as well, or a part of a large one).
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::tree::{CloneMark, NodeId, Tree};
 
@@ -225,22 +227,126 @@ pub(crate) fn to_sets(found: HashMap<Vec<u32>, u64>, units: &[Unit]) -> Vec<Shar
     sets
 }
 
+/// Physical ranges of one mapped file, merged and in file order.
+pub(crate) type FileRanges = Arc<[(u64, u64)]>;
+
+/// At most this many ranges are kept between scans (16 bytes each), so a
+/// refresh maps only files that are new or changed (see [`Extents`]).
+const MAX_CACHED_RANGES: usize = 4_000_000;
+
+/// Where the files mapped by the last mapping have their blocks, with the
+/// date and length they had then. Kept in memory only (not saved).
+#[derive(Debug, Default)]
+pub(crate) struct Extents {
+    pub(crate) files: HashMap<NodeId, (i64, u64, FileRanges)>,
+}
+
+impl Extents {
+    /// Forgets files whose blocks may have changed (or that are gone).
+    pub(crate) fn forget(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        for id in ids {
+            self.files.remove(&id);
+        }
+    }
+}
+
+/// What a mapping has to do: the units, and for each either its ranges from
+/// [`Extents`] or the file to map. Made while the tree can be read, run
+/// without it (see [`run`]).
+pub(crate) struct MapPlan {
+    units: Vec<Unit>,
+    known: Vec<Option<FileRanges>>,
+    /// Per unit: the file whose ranges stand for it, its date and length,
+    /// and its path when it must be mapped.
+    files: Vec<(NodeId, i64, u64, Option<PathBuf>)>,
+}
+
+impl MapPlan {
+    /// Units whose blocks must be read from disk.
+    pub(crate) fn to_map(&self) -> usize {
+        self.known.iter().filter(|k| k.is_none()).count()
+    }
+}
+
+/// Plans mapping the clones of `tree`. Files in `cache` whose date and
+/// length did not change are not mapped again.
+pub(crate) fn plan(tree: &Tree, cache: Option<&Extents>) -> MapPlan {
+    let units = units(tree);
+    let mut known = Vec::with_capacity(units.len());
+    let mut files = Vec::with_capacity(units.len());
+    let key = |id: NodeId| {
+        let len = tree.clone_info(id).map_or(0, |c| c.len);
+        (tree.raw(id).mtime, len)
+    };
+    for u in &units {
+        // Exact clones use the same blocks: any member mapped before will do.
+        let hit = cache.and_then(|c| {
+            u.members.iter().find_map(|&m| {
+                let (mtime, len) = key(m);
+                match c.files.get(&m) {
+                    Some((t, l, r)) if *t == mtime && *l == len && mtime != 0 => {
+                        Some((m, r.clone()))
+                    }
+                    _ => None,
+                }
+            })
+        });
+        match hit {
+            Some((m, r)) => {
+                let (mtime, len) = key(m);
+                files.push((m, mtime, len, None));
+                known.push(Some(r));
+            }
+            None => {
+                let (mtime, _) = key(u.file);
+                files.push((u.file, mtime, u.len, Some(tree.path_of(u.file))));
+                known.push(None);
+            }
+        }
+    }
+    MapPlan {
+        units,
+        known,
+        files,
+    }
+}
+
 /// Maps the blocks of the clones in `tree` (macOS). Returns None when the
 /// scan was cancelled meanwhile, or on other systems.
+pub(crate) fn measure(
+    tree: &Tree,
+    progress: &crate::scanner::Progress,
+) -> Option<(Sharing, Extents)> {
+    run(plan(tree, None), progress)
+}
+
+/// Runs a [`MapPlan`]: maps what is not known yet and works out which files
+/// share which blocks. Needs no access to the tree. Returns the new cache of
+/// ranges too. None when cancelled through `progress`, or on other systems.
 #[cfg(target_os = "macos")]
-pub(crate) fn measure(tree: &Tree, progress: &crate::scanner::Progress) -> Option<Sharing> {
+pub(crate) fn run(
+    plan: MapPlan,
+    progress: &crate::scanner::Progress,
+) -> Option<(Sharing, Extents)> {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering;
 
-    let units = units(tree);
+    let MapPlan {
+        units,
+        known,
+        files,
+    } = plan;
     if units.is_empty() {
-        return Some(Sharing::default());
+        return Some((Sharing::default(), Extents::default()));
     }
     // Large files are mapped in pieces, so one huge disk image does not
     // keep a single thread busy while the others wait.
     const PIECE: u64 = 1 << 30;
     let mut jobs: Vec<(u32, u64, u64)> = Vec::new();
     for (i, u) in units.iter().enumerate() {
+        if known[i].is_some() {
+            continue;
+        }
         let len = u.len.max(1);
         let mut start = 0;
         while start < len {
@@ -248,11 +354,13 @@ pub(crate) fn measure(tree: &Tree, progress: &crate::scanner::Progress) -> Optio
             start += PIECE;
         }
     }
-    let paths: Vec<std::ffi::CString> = units
+    let paths: Vec<std::ffi::CString> = files
         .iter()
-        .map(|u| {
+        .map(|(_, _, _, p)| {
             use std::os::unix::ffi::OsStrExt;
-            std::ffi::CString::new(tree.path_of(u.file).as_os_str().as_bytes()).unwrap_or_default()
+            p.as_ref()
+                .and_then(|p| std::ffi::CString::new(p.as_os_str().as_bytes()).ok())
+                .unwrap_or_default()
         })
         .collect();
     progress
@@ -272,28 +380,58 @@ pub(crate) fn measure(tree: &Tree, progress: &crate::scanner::Progress) -> Optio
             })
             .collect()
     };
-    let mapped = match rayon::ThreadPoolBuilder::new()
-        .num_threads(MAP_THREADS)
-        .thread_name(|i| format!("clones-{i}"))
-        .build()
-    {
-        Ok(pool) => pool.install(map_all),
-        Err(_) => map_all(),
+    let mapped = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(MAP_THREADS)
+            .thread_name(|i| format!("clones-{i}"))
+            .build()
+        {
+            Ok(pool) => pool.install(map_all),
+            Err(_) => map_all(),
+        }
     };
     progress.measuring.store(false, Ordering::Relaxed);
     if progress.is_cancelled() {
         return None;
     }
     let mut failed_unit = vec![false; units.len()];
-    let mut extents = vec![0usize; units.len()];
-    for (&(u, _, _), r) in jobs.iter().zip(&mapped) {
+    let mut fresh: Vec<Vec<(u64, u64)>> = vec![Vec::new(); units.len()];
+    for (&(u, _, _), r) in jobs.iter().zip(mapped) {
         match r {
-            Ok(v) => extents[u as usize] += v.len(),
+            Ok(v) => fresh[u as usize].extend(v),
             Err(_) => failed_unit[u as usize] = true,
         }
     }
+    let ranges_of: Vec<FileRanges> = known
+        .into_iter()
+        .zip(fresh)
+        .map(|(k, f)| k.unwrap_or_else(|| f.into()))
+        .collect();
+    finish(units, files, ranges_of, failed_unit)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn run(
+    _plan: MapPlan,
+    _progress: &crate::scanner::Progress,
+) -> Option<(Sharing, Extents)> {
+    None
+}
+
+/// Sweeps the ranges of every unit (see [`sweep`]) into a [`Sharing`], and
+/// keeps the ranges for next time when there are not too many.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn finish(
+    units: Vec<Unit>,
+    files: Vec<(NodeId, i64, u64, Option<PathBuf>)>,
+    ranges_of: Vec<FileRanges>,
+    mut failed_unit: Vec<bool>,
+) -> Option<(Sharing, Extents)> {
     let mut total = 0usize;
-    for (u, &n) in extents.iter().enumerate() {
+    for (u, r) in ranges_of.iter().enumerate() {
+        let n = r.len();
         if n > MAX_EXTENTS_PER_FILE || total + n > MAX_RANGES {
             failed_unit[u] = true;
         } else if !failed_unit[u] {
@@ -301,9 +439,9 @@ pub(crate) fn measure(tree: &Tree, progress: &crate::scanner::Progress) -> Optio
         }
     }
     let mut ranges: Vec<Range> = Vec::with_capacity(total);
-    for (&(u, _, _), r) in jobs.iter().zip(mapped) {
-        if let (Ok(v), false) = (r, failed_unit[u as usize]) {
-            ranges.extend(v.into_iter().map(|(s, e)| (s, e, u)));
+    for (u, r) in ranges_of.iter().enumerate() {
+        if !failed_unit[u] {
+            ranges.extend(r.iter().map(|&(s, e)| (s, e, u as u32)));
         }
     }
     let members: Vec<u32> = units.iter().map(|u| u.members.len() as u32).collect();
@@ -324,12 +462,15 @@ pub(crate) fn measure(tree: &Tree, progress: &crate::scanner::Progress) -> Optio
             (None, false) => {}
         }
     }
-    Some(sharing)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn measure(_tree: &Tree, _progress: &crate::scanner::Progress) -> Option<Sharing> {
-    None
+    let mut extents = Extents::default();
+    if total <= MAX_CACHED_RANGES {
+        for (u, (id, mtime, len, _)) in files.into_iter().enumerate() {
+            if !failed_unit[u] {
+                extents.files.insert(id, (mtime, len, ranges_of[u].clone()));
+            }
+        }
+    }
+    Some((sharing, extents))
 }
 
 #[cfg(target_os = "macos")]

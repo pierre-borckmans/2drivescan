@@ -359,6 +359,12 @@ export function createMock() {
   const listeners = new Map();
   const emit = (event, payload) => (listeners.get(event) || []).forEach((cb) => cb(payload));
 
+  // Live updates (see set_live_refresh): on, a scan is open, last status.
+  let liveOn = false;
+  let hasResult = false;
+  let liveStatus = null;
+  let currentVolume = null;
+
   let nodes = null;
   let rootId = 0;
   let rootPath = '/';
@@ -642,7 +648,19 @@ export function createMock() {
   ];
 
   const handlers = {
-    app_info: () => ({ version: '0.5.0', os: 'macos', arch: 'aarch64', home: '/Users/joost', full_disk_access: true, preview: true }),
+    app_info: () => ({ version: '0.5.0', os: 'macos', arch: 'aarch64', home: '/Users/joost', full_disk_access: true, live_refresh: true, preview: true }),
+    // Keeping the open scan up to date (live.rs): the demo has no disk to
+    // watch, so it only reports the status, and "refreshes" after a move to
+    // the Trash or when asked.
+    set_live_refresh: ({ enabled }) => {
+      liveOn = !!enabled;
+      setLive(liveOn && hasResult ? 'idle' : 'off');
+    },
+    refresh_now: () => {
+      if (!liveOn || !hasResult) throw new Error('not watching the open scan');
+      fakeRefresh();
+    },
+    live_status: () => liveStatus,
     list_volumes: () => VOLUMES,
     pick_folder: () => '/Users/joost/Developer',
     saved_scans: () =>
@@ -662,6 +680,9 @@ export function createMock() {
       const record = saved.get(path);
       if (!record || !record.complete) throw new Error('no saved scan');
       const vol = prepare(path);
+      currentVolume = vol || null;
+      hasResult = true;
+      setTimeout(() => setLive(liveOn ? 'idle' : 'off'), 0);
       return { scan_id: 0, stats: { ...stats(), scanned_at_ms: record.scanned_at_ms }, elapsed_ms: record.elapsed_ms, volume: vol || null, saved: true, previous_ms: path === '/' ? PREVIOUS_MS : null, file_dates: true };
     },
     start_scan: ({ path, full, exclude }) => {
@@ -670,6 +691,8 @@ export function createMock() {
       const previous = saved.get(path);
       const incremental = !!previous && !full;
       const vol = prepare(path);
+      currentVolume = vol || null;
+      hasResult = false;
       // Excluded folders inside this scan are left out, like the real scanner.
       for (const e of exclude || []) {
         const ex = findPath(e);
@@ -709,6 +732,11 @@ export function createMock() {
           const s = { ...stats(), scanned_at_ms: scannedAt };
           saved.set(path, { root_path: path, scanned_at_ms: scannedAt, elapsed_ms: el, complete: true, size: s.size - hiddenBytes, files: s.files, dirs: s.dirs, unreadable: s.unreadable, nodes: nodes.length });
           emit('scan-done', { scan_id: id, stats: s, elapsed_ms: el, volume: vol || null, saved: false, previous_ms: previous?.complete ? previous.scanned_at_ms : null, file_dates: true, ...(incremental ? { changed_folders: 120 } : {}) });
+          hasResult = true;
+          // ?live=stale shows the hint the app gives when the system lost
+          // track of changes.
+          const stale = new URLSearchParams(globalThis.location?.search || '').get('live') === 'stale';
+          setLive(liveOn ? (stale ? 'stale' : 'idle') : 'off');
         }
       }, 70);
       currentScan = { path, scannedAt };
@@ -958,9 +986,25 @@ export function createMock() {
       let smaller = 0;
       for (const id of todo) smaller += remove(id);
       const s = stats();
+      // The real app sees the Trash change on disk and refreshes quietly.
+      if (todo.length) setTimeout(fakeRefresh, 1200);
       return { removed: todo, failed: [], freed: Math.min(frees, smaller), stats: s };
     },
   };
+
+  function setLive(state) {
+    liveStatus = { state };
+    emit('live-status', liveStatus);
+  }
+
+  function fakeRefresh() {
+    if (!liveOn || !hasResult) return;
+    setLive('updating');
+    setTimeout(() => {
+      emit('scan-refreshed', { stats: stats(), volume: currentVolume || null, folders: 3, added: 0, removed: 0, changed: 0, elapsed_ms: 40 });
+      setLive('idle');
+    }, 500);
+  }
 
   return {
     async invoke(cmd, args) {

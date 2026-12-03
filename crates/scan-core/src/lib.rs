@@ -7,6 +7,7 @@ mod clone_tests;
 pub mod duplicates;
 pub mod history;
 mod listing;
+pub mod live;
 pub mod scanner;
 mod sharing;
 pub mod store;
@@ -18,6 +19,7 @@ pub use duplicates::{
 };
 pub use history::{Changes, Fallback, HistoryMark};
 pub use listing::disable_cloud_downloads;
+pub use live::{Batch, Batcher, LiveEvent, RefreshReport, Watcher};
 pub use scanner::{scan, Progress, ProgressSnapshot, ScanError, ScanOptions};
 pub use store::SavedScan;
 pub use tree::{

@@ -18,6 +18,8 @@ const PREFS = {
   motion: { key: '2ds-motion', def: 'auto', values: ['auto', 'on', 'off'] },
   // Look for a new version at startup: 'on' | 'off'
   updateCheck: { key: '2ds-auto-update', def: 'on', values: ['on', 'off'] },
+  // Keep the open scan up to date while the app runs (macOS): 'on' | 'off'
+  liveRefresh: { key: '2ds-live', def: 'on', values: ['on', 'off'] },
   // Time (ms) of the last successful update check.
   updateChecked: { key: '2ds-update-checked', def: '' },
 };

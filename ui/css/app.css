@@ -1102,6 +1102,56 @@ body:not([data-screen='result']) .crumbs {
   text-decoration: underline;
 }
 
+/* Keeping the open scan up to date: a dot that pulses while updating. */
+.live-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-slot:empty {
+  display: none;
+}
+
+.live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3ddc97;
+  box-shadow: 0 0 0 3px rgba(61, 220, 151, 0.15);
+}
+
+.live-status.updating .live-dot {
+  background: var(--accent-2);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-2) 20%, transparent);
+  animation: live-pulse 1s ease-in-out infinite;
+}
+
+.live-status.stale {
+  color: #ffb86b;
+}
+
+.live-status .icon {
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes live-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.no-motion .live-status.updating .live-dot {
+  animation: none;
+}
+
 .tip {
   margin-left: auto;
   overflow: hidden;
