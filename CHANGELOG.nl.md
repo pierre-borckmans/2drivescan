@@ -4,6 +4,14 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **De prullenmand legen vanuit de app.** Items naar de prullenmand verplaatsen maakt niets vrij tot je de
+  prullenmand leegt, dus de opruimsuggestie Prullenmand en de melding na "Naar prullenmand" hebben nu een knop
+  "Prullenmand legen". Die meet wat de prullenmand op de schijf inneemt en vraagt "N items (grootte) in de
+  prullenmand definitief verwijderen?" voor er iets verdwijnt. Op een Mac leegt de Finder de prullenmand (op elke
+  schijf en in iCloud Drive), dus de eerste keer vraagt macOS of 2DriveScan de Finder mag aansturen. Op Windows
+  wordt de prullenbak van elke schijf geleegd, op Linux elke prullenmandmap. Daarna verdwijnen de items uit de open
+  scan, wordt de scan opnieuw bewaard en wordt de vrije ruimte opnieuw gelezen. De melding na "Naar prullenmand"
+  zegt niet meer dat de ruimte vrij is: ze zegt hoeveel het legen van de prullenmand vrijmaakt.
 - **APFS-klonen tellen één keer.** Op een Mac deelt een kopie gemaakt met `cp -c` of Dupliceer in de Finder haar
   blokken met het origineel, dus vijf klonen van een schijfkopie van 12 GB nemen 12 GB in, geen 60. 2DriveScan
   telde ze toch allemaal op. Exacte klonen in één map tellen nu één keer (die met de kleinste naam houdt de

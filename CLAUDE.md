@@ -13,8 +13,8 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
   macOS-only code is only tested on the macOS CI runner (`bulk_listing_matches_read_dir`).
 - `src-tauri/src/main.rs` – Tauri commands (scan, view, list, search, trash, reveal, compare, duplicates…);
   `volumes.rs` – drive list and per-OS scan rules (stay on one volume, macOS firmlinks, Linux pseudo filesystems);
-  `cleanup.rs` – cleanup suggestions per OS and the CSV export. Saving a new scan moves the finished one it
-  replaces to `<hash>.prev` (the previous scan used for "Changes").
+  `cleanup.rs` – cleanup suggestions per OS and the CSV export; `trashbin.rs` – measuring and emptying the Trash.
+  Saving a new scan moves the finished one it replaces to `<hash>.prev` (the previous scan used for "Changes").
 - `ui/js/main.js` – app controller; `sunburst.js` – canvas chart with camera-based zoom animation;
   `treemap.js` – squarified treemap with the same interface and colors;
   `mock.js` – demo backend used when `window.__TAURI__` is missing (browser preview / website demo);
@@ -25,6 +25,11 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
 ## Conventions
 - Never delete the user's files permanently: removal always goes through the OS Trash (`trash` crate). The only
   files deleted directly are 2DriveScan's own saved scans (pruning beyond 12, "Remove saved scans" in Settings).
+  One exception: "Empty Trash" (`src-tauri/src/trashbin.rs`, command `empty_trash`) empties the OS Trash, and only
+  after the user clicked it and confirmed the dialog that shows the Trash's measured size. macOS: Finder via
+  AppleScript (needs `NSAppleEventsUsageDescription` in `Info.plist` and the apple-events entitlement); Windows:
+  `SHEmptyRecycleBinW`; Linux: `trash::os_limited::purge_all`. Nothing else may delete permanently, and tests must
+  never empty the real Trash.
 - New Tauri commands must be registered in `generate_handler!` and mirrored in `ui/js/mock.js`.
 - Before pushing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Commits are authored by the owner, with Claude as co-author. In a fresh checkout first run

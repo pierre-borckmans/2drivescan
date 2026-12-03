@@ -6,6 +6,7 @@ mod protect;
 // Only macOS reads snapshots; elsewhere the module just returns nothing.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod snapshots;
+mod trashbin;
 mod volumes;
 
 use std::path::{Path, PathBuf};
@@ -1174,6 +1175,7 @@ fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
         "https://2drivescan.app",
         "https://github.com/pierre-borckmans/2drivescan",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
         "x-apple.systempreferences:com.apple.Software-Update-Settings.extension",
         "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension",
     ];
@@ -1203,6 +1205,19 @@ fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
         ctx.set_delete_method(DeleteMethod::NsFileManager);
     }
     ctx.delete(path).map_err(|e| e.to_string())
+}
+
+/// Removes items deleted on disk from the open tree and returns about how
+/// much space that frees.
+fn remove_nodes(tree: &mut Tree, ids: &[NodeId]) -> u64 {
+    // Blocks shared with clones that stay are not freed; blocks only the
+    // removed items shared count once.
+    let reclaimable = tree.reclaimable_together(ids);
+    let mut smaller = 0u64;
+    for &id in ids {
+        smaller += tree.remove(id).unwrap_or(0);
+    }
+    smaller.min(reclaimable)
 }
 
 #[tauri::command]
@@ -1257,14 +1272,7 @@ async fn trash_nodes(
             .write()
             .map_err(|_| "state poisoned".to_string())?;
         guard.as_mut().map(|tree| {
-            // Blocks shared with clones that stay are not freed; blocks only
-            // the removed items shared count once.
-            let reclaimable = tree.reclaimable_together(&removed);
-            let mut smaller = 0u64;
-            for &id in &removed {
-                smaller += tree.remove(id).unwrap_or(0);
-            }
-            freed = smaller.min(reclaimable);
+            freed = remove_nodes(tree, &removed);
             tree.stats()
         })
     };
@@ -1277,6 +1285,89 @@ async fn trash_nodes(
         failed,
         freed,
         stats,
+    })
+}
+
+/// What the Trash holds right now, measured on disk.
+#[tauri::command]
+async fn trash_usage(app: AppHandle) -> CmdResult<trashbin::TrashUsage> {
+    let home = app.path().home_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || trashbin::usage(home.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+struct EmptyReport {
+    /// Space the Trash took before minus what it takes now.
+    freed: u64,
+    /// Items deleted.
+    items: u64,
+    /// Items still in the Trash (that could not be deleted).
+    left: u64,
+    /// Nodes of the open tree removed (they were in the Trash).
+    removed: Vec<NodeId>,
+    stats: Option<TreeStats>,
+    /// The scanned volume with its free space read again.
+    volume: Option<Volume>,
+}
+
+/// Empties the Trash: deletes what it holds for good. The UI only calls this
+/// after the user clicked "Empty Trash" and confirmed.
+#[tauri::command]
+async fn empty_trash(app: AppHandle, state: State<'_, AppState>) -> CmdResult<EmptyReport> {
+    let home = app.path().home_dir().ok();
+    let (before, after) = tauri::async_runtime::spawn_blocking(move || {
+        let before = trashbin::usage(home.as_deref()).ok();
+        trashbin::empty()?;
+        Ok::<_, String>((before, trashbin::usage(home.as_deref()).ok()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let home = app.path().home_dir().ok();
+    let folders = trashbin::folders(home.as_deref());
+    let mut tree_freed = 0;
+    let mut removed = Vec::new();
+    let mut root = None;
+    cancel_dup(&state);
+    let stats = {
+        let mut guard = state
+            .tree
+            .write()
+            .map_err(|_| "state poisoned".to_string())?;
+        guard.as_mut().map(|tree| {
+            removed = trashbin::gone_children(tree, &folders);
+            tree_freed = remove_nodes(tree, &removed);
+            root = Some(tree.root_path().to_path_buf());
+            tree.stats()
+        })
+    };
+    if !removed.is_empty() {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || resave_current(&app));
+    }
+    let (freed, items, left) = match (before, after) {
+        (Some(b), Some(a)) => (
+            b.bytes.saturating_sub(a.bytes),
+            b.items.saturating_sub(a.items),
+            a.items,
+        ),
+        _ => (tree_freed, removed.len() as u64, 0),
+    };
+    let volume = match root {
+        Some(root) => tauri::async_runtime::spawn_blocking(move || volumes::plan_for(&root).volume)
+            .await
+            .unwrap_or(None),
+        None => None,
+    };
+    Ok(EmptyReport {
+        freed,
+        items,
+        left,
+        removed,
+        stats,
+        volume,
     })
 }
 
@@ -1326,6 +1417,8 @@ fn main() {
             open_external,
             space_details,
             trash_nodes,
+            trash_usage,
+            empty_trash,
             check_update,
             install_update,
         ])

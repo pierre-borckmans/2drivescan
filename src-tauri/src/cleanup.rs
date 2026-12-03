@@ -26,7 +26,7 @@ enum Rule {
     /// Everything inside the folder can go; the folder itself stays.
     Contents,
     /// Shown for information only: the size of the file or folder (the Trash:
-    /// empty it in Finder/Explorer; with a command: a tool frees it).
+    /// the UI offers to empty it; with a command: a tool frees it).
     Info,
     /// Every outermost folder with this name below the scan root.
     Named(&'static str),
