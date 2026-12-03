@@ -501,6 +501,12 @@ function showHome() {
 
 // ------------------------------------------------------------------ scanning
 
+// The size of the saved scan being opened, from its summary.
+function openingSize() {
+  const saved = state.saved.get(state.scanPath);
+  return saved && saved.size ? bytes(saved.size) : '…';
+}
+
 function renderScan({ opening = false } = {}) {
   $('#screen-scan').innerHTML = `
     <div class="scan">
@@ -510,7 +516,7 @@ function renderScan({ opening = false } = {}) {
         <div class="ring r1"></div>
         <div class="ring r2"></div>
         <div class="ring r3"></div>
-        <div class="core"><div><div class="core-size" id="sc-bytes">0 B</div><div class="core-label">${esc(t('found'))}</div></div></div>
+        <div class="core"><div><div class="core-size" id="sc-bytes">${opening ? esc(openingSize()) : '0 B'}</div><div class="core-label">${esc(t(opening ? 'saved_scan' : 'found'))}</div></div></div>
       </div>
       <div class="scan-title">${esc(t(opening ? 'opening' : 'scanning'))} ${esc(state.scanLabel)}<small>${esc(state.scanPath)}</small></div>
       <div class="scan-stats"${opening ? ' hidden' : ''}>
