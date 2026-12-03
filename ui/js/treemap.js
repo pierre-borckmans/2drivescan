@@ -339,7 +339,7 @@ export class Treemap {
     const center = this.theme.center;
     for (const r of this.rects) {
       if (r.depth === 0 || r.node.kind === 'group') continue;
-      const name = r.node.kind === 'hidden' ? this.cb.hiddenLabel?.(r.node) || r.node.name : r.node.name;
+      const name = r.node.kind === 'hidden' || r.node.kind === 'part' ? this.cb.hiddenLabel?.(r.node) || r.node.name : r.node.name;
       const color = this.colorFor(r);
       ink(r.header ? mix(center, color, 0.75) : color);
       if (r.header) {
@@ -385,7 +385,7 @@ export class Treemap {
   setHover(hit, e) {
     const changed = hit !== this.hover;
     this.hover = hit;
-    this.canvas.style.cursor = hit ? (hit.node.kind === 'dir' && hit.node.has_children ? 'zoom-in' : 'pointer') : 'default';
+    this.canvas.style.cursor = hit ? (hit.node.id >= 0 && hit.node.has_children ? 'zoom-in' : 'pointer') : 'default';
     if (changed) this.render();
     this.cb.onHover?.(hit ? hit.node : null, e, { center: false, arc: hit });
   }

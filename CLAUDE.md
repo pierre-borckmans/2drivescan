@@ -18,7 +18,12 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
   macOS-only code is only tested on the macOS CI runner (`bulk_listing_matches_read_dir`).
 - `src-tauri/src/main.rs` – Tauri commands (scan, view, list, search, trash, reveal, compare, duplicates…);
   `volumes.rs` – drive list and per-OS scan rules (stay on one volume, macOS firmlinks, Linux pseudo filesystems);
-  `cleanup.rs` – cleanup suggestions per OS and the CSV export; `trashbin.rs` – measuring and emptying the Trash.
+  `cleanup.rs` – cleanup suggestions per OS and the CSV export; `trashbin.rs` – measuring and emptying the Trash;
+  `vmimages.rs` – disk images of container tools (OrbStack, Docker Desktop, Colima, Podman, Rancher Desktop): found
+  by path, broken down by asking the tool's CLI (`docker system df -v`, `orbctl list/info`), cleanups. The
+  breakdown is never stored in the tree: `get_view` / `list_children` add it as synthetic `part` nodes (id -1)
+  below the image, scaled so they add up to the image's size as the tree has it, so saving, live refresh and
+  Changes never see them. Breakdowns are cached per image path for a minute.
   Saving a new scan moves the finished one it replaces to `<hash>.prev` (the previous scan used for "Changes").
   `live.rs` – "Keep scan up to date" (macOS): one watcher session per open tree (stopped by `set_tree`), no
   refresh while a scan, duplicate search or trash runs, `scan-refreshed` / `live-status` events. A refreshed
@@ -39,6 +44,18 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
   AppleScript (needs `NSAppleEventsUsageDescription` in `Info.plist` and the apple-events entitlement); Windows:
   `SHEmptyRecycleBinW`; Linux: `trash::os_limited::purge_all`. Nothing else may delete permanently, and tests must
   never empty the real Trash.
+- Second exception (besides Empty Trash, the only place the app runs something that removes data): `vmimages.rs`
+  runs a container tool's own CLI.
+  Read-only to list what an image holds (`docker system df [-v] --format json`, `orbctl status`, `orbctl list`,
+  `orbctl info <name>`), and four cleanups (`Action`: `docker volume prune -a`, `image prune -a`,
+  `builder prune -a`, `container prune`), only after the user clicked Run and confirmed the dialog that lists what
+  goes. Rules: the UI sends an action id, never a command line; arguments are fixed arrays, no shell; binaries come
+  from a list of absolute paths and must be executable (missing: nothing runs); nothing runs unless the tool
+  already runs, checked without starting it (socket connect; OrbStack also its control socket, then
+  `orbctl status`), because the docker CLI on OrbStack's socket can start OrbStack; `DOCKER_HOST` points at the
+  image's own engine; every command has a timeout and runs off the UI thread and outside the tree lock.
+  Deleting a Linux machine (`orb delete`) is only shown to copy, never run. Tests use a fake `Runner`; never run a
+  prune on a real machine in tests.
 - New Tauri commands must be registered in `generate_handler!` and mirrored in `ui/js/mock.js`.
 - Before pushing: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Commits are authored by the owner, with Claude as co-author. In a fresh checkout first run

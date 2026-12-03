@@ -4,7 +4,7 @@ import { bytes, bytesParts, count, percent, duration, truncateMiddle, escapeHtml
 import { icon } from './icons.js';
 import { Sunburst } from './sunburst.js';
 import { Treemap } from './treemap.js';
-import { CATEGORIES, CATEGORY_COLORS, HIDDEN_COLOR, GROUP_COLOR, CHANGE_COLORS, css } from './colors.js';
+import { CATEGORIES, CATEGORY_COLORS, HIDDEN_COLOR, GROUP_COLOR, CHANGE_COLORS, css, partColor } from './colors.js';
 import { getPref, setPref, getList, setList, animationsOn } from './prefs.js';
 import { initSettings, openSettings, toggleSettings, settingsOpen, closeSettings, refreshSettings, settingsProgress, URLS } from './settings.js';
 
@@ -54,6 +54,9 @@ const state = {
   // Keeping the open scan up to date: the backend's last status
   // ({state: 'idle' | 'updating' | 'stale'}), null when not watching.
   live: null,
+  // Disk images of container tools in the open scan, and what their tools
+  // report is inside (image id -> breakdown).
+  vm: { result: null, images: [], bd: new Map(), acting: false },
 };
 
 let chart = null;
@@ -83,9 +86,17 @@ function hiddenHint(node) {
   return `${t('volume_hint')}${known ? ` ${t(known)}` : ''}`;
 }
 
+// Parts of a disk image that have a label rather than a name of their own.
+const PART_LABELS = new Set(['volumes', 'images', 'containers', 'build_cache', 'machines', 'system', 'shared_layers', 'volumes_other', 'cache_other']);
+const TOOL_NAMES = { orbstack: 'OrbStack', docker_desktop: 'Docker Desktop', colima: 'Colima', podman: 'Podman', rancher: 'Rancher Desktop' };
+const toolName = (key) => TOOL_NAMES[key] || key || '';
+/** A container tool's disk image (a file the app can look inside). */
+const isVmImage = (node) => node?.part?.key === 'image';
+
 function displayName(node) {
   if (!node) return '';
   if (node.kind === 'hidden') return isHiddenRest(node) ? t('hidden_space') : node.name;
+  if (node.kind === 'part') return PART_LABELS.has(node.part?.key) ? t(`vm_${node.part.key}`) : node.name;
   if (node.kind === 'group') return t('smaller_items', { n: count(node.items) });
   if (node.id === state.rootId) return state.scanLabel || node.name;
   return node.name;
@@ -138,6 +149,7 @@ function shortDate(ms, withTime = false) {
 function colorFor(item) {
   if (item.kind === 'hidden') return css(HIDDEN_COLOR);
   if (item.kind === 'group') return css(GROUP_COLOR);
+  if (item.kind === 'part') return css(partColor(item));
   return chart?.colorOf(item.id) || css(CATEGORY_COLORS[item.cat ?? 7]);
 }
 
@@ -698,7 +710,7 @@ function createChart() {
     onClick: (node) => {
       if (node.id < 0) return;
       if (opensSpaceDialog(node)) openSpaceDialog();
-      else if (node.kind === 'dir' && node.has_children) zoomIn(node.id);
+      else if ((node.kind === 'dir' || isVmImage(node)) && node.has_children) zoomIn(node.id);
       else highlightRow(node.id, true);
     },
     onDblClick: (node) => {
@@ -783,6 +795,8 @@ function showResult() {
   renderResultShell();
   setColorMode(state.colorMode);
   navigate(state.rootId, 'sweep');
+  // What container tools' disk images hold, when the tools run.
+  loadVm();
   // Compare with the previous scan in the background.
   ensureComparison().then((c) => {
     if (!c || document.body.dataset.screen !== 'result') return;
@@ -1176,6 +1190,8 @@ async function onRefreshed(d) {
   renderStatus();
   await refreshView();
   resolveCollector();
+  // A disk image that changed: ask its tool again (reused for a minute).
+  loadVm();
 }
 
 /**
@@ -1228,6 +1244,8 @@ async function navigate(id, mode = 'pop', anchorId = null) {
     if (state.navigating === token) state.navigating = 0;
   }
   if (token !== state.navToken) return;
+  // Another item: its list starts at the top.
+  if (id !== state.focusId && $('#p-body')) $('#p-body').scrollTop = 0;
   state.focusId = id;
   state.view = view;
   chart.setData(view.root, mode, anchorId);
@@ -1274,7 +1292,7 @@ function renderPanelHead() {
   const root = state.view.root;
   $('#p-title').textContent = displayName(root);
   $('#p-title').title = state.view.path;
-  $('#p-sub').textContent = `${bytes(root.size)} · ${itemsLabel(root.items)}`;
+  $('#p-sub').textContent = isVmImage(root) ? `${bytes(root.size)} · ${t('vm_disk_image', { tool: toolName(root.part.tool) })}` : `${bytes(root.size)} · ${itemsLabel(root.items)}`;
   $('#p-sub').title = cloneNote(root);
 }
 
@@ -1283,7 +1301,7 @@ function renderPanelHead() {
 function rowHtml(item, { total, sub = null, showPct = true, meta = null, pct = null, barColor = null }) {
   const color = colorFor(item);
   const isDir = item.kind === 'dir';
-  const glyphIcon = item.kind === 'group' ? 'layers' : item.kind === 'hidden' ? (isHiddenRest(item) ? 'lock' : 'drive') : isDir ? 'folder' : 'file';
+  const glyphIcon = item.kind === 'group' ? 'layers' : item.kind === 'hidden' ? (isHiddenRest(item) ? 'lock' : 'drive') : isDir ? 'folder' : isVmImage(item) || item.kind === 'part' ? partIcon(item) : 'file';
   const clickable = item.id >= 0 && (item.kind !== 'hidden' || opensSpaceDialog(item));
   const share = pct ?? (total ? Math.min(1, item.size / total) : 0);
   const collected = state.collector.has(item.id) ? ' collected' : '';
@@ -1327,10 +1345,13 @@ async function refreshPanel() {
     } else if (state.tab === 'contents') {
       const items = await api.listChildren(id, LIST_LIMIT);
       if (token !== state.panelToken) return;
+      if (isVmImage(state.view.root)) {
+        renderVmPanel(body, id, items, total);
+        return;
+      }
       items.forEach((h) => h.id >= 0 && state.rows.set(h.id, h));
-      body.innerHTML = items.length
-        ? items.map((h) => rowHtml(h, { total, sub: h.kind === 'dir' ? itemsLabel(h.items) : h.kind === 'hidden' && !isHiddenRest(h) ? t('volume_sub') : null })).join('')
-        : `<div class="empty">${esc(t('empty_folder'))}</div>`;
+      const subOf = (h) => (h.kind === 'dir' ? itemsLabel(h.items) : h.kind === 'hidden' && !isHiddenRest(h) ? t('volume_sub') : isVmImage(h) ? vmRowSub(h) : null);
+      body.innerHTML = items.length ? items.map((h) => rowHtml(h, { total, sub: subOf(h) })).join('') : `<div class="empty">${esc(t('empty_folder'))}</div>`;
     } else if (state.tab === 'largest') {
       const hits = await api.largestFiles(id, 150, state.ageDays);
       if (token !== state.panelToken) return;
@@ -1554,18 +1575,20 @@ async function renderCleanup(body, token) {
   }
   const item = (sg, i) => {
     const key = sg.key === 'trash' && isWindows() ? 'trash_win' : sg.key;
+    const vars = { tool: toolName(sg.tool) };
     const folders = sg.folders || sg.key === 'node_modules';
-    const countText = sg.command ? '' : ` · ${folders ? (sg.count === 1 ? t('clean_folders_one') : t('clean_folders', { n: count(sg.count) })) : itemsLabel(sg.count)}`;
-    const iconName = sg.command ? 'terminal' : sg.info ? 'trash' : sg.key === 'old_downloads' ? 'download' : folders ? 'layers' : 'broom';
+    const countText = sg.command || sg.tool ? '' : ` · ${folders ? (sg.count === 1 ? t('clean_folders_one') : t('clean_folders', { n: count(sg.count) })) : itemsLabel(sg.count)}`;
+    const iconName = sg.tool ? 'drive' : sg.command ? 'terminal' : sg.info ? 'trash' : sg.key === 'old_downloads' ? 'download' : folders ? 'layers' : 'broom';
     return `
         <div class="sugg">
           <div class="sugg-icon">${icon(iconName)}</div>
           <div class="sugg-text">
-            <b>${esc(t(`s_${key}`))}</b>
-            <p>${esc(t(`s_${key}_d`))}</p>
+            <b>${esc(t(`s_${key}`, vars))}</b>
+            <p>${esc(t(`s_${key}_d`, vars))}</p>
             <span class="sugg-meta"><b>${esc(bytes(sg.size))}</b>${esc(countText)}${sg.reclaimable != null && bytes(sg.reclaimable) !== bytes(sg.size) ? ` · ${esc(t('clean_frees', { size: bytes(sg.reclaimable) }))}` : ''}</span>
           </div>
           ${sg.command ? `<div class="sugg-cmd"><code>${esc(sg.command)}</code></div>` : ''}
+          ${sg.tool ? `<div class="sugg-vm">${vmStateHtml(sg.focus, sg.tool)}</div>` : ''}
           <div class="sugg-actions">
             ${sg.command ? `<button class="btn btn-sm" type="button" data-copy-cmd="${i}">${icon('copy')}${esc(t('clean_copy_cmd'))}</button>` : ''}
             ${sg.focus != null ? `<button class="btn btn-sm ghost" type="button" data-show="${i}">${esc(t('clean_show'))}</button>` : ''}
@@ -1594,6 +1617,223 @@ async function renderCleanup(body, token) {
   );
   body.querySelectorAll('[data-collect]').forEach((b) => b.addEventListener('click', () => addManyToCollector(list[+b.dataset.collect].ids)));
   body.querySelector('[data-empty-trash]')?.addEventListener('click', confirmEmptyTrash);
+  bindVm(body);
+}
+
+// ------------------------------------------------------------------ disk images of container tools
+
+/**
+ * Asks the backend which disk images of container tools the scan holds, and
+ * what their tools report is inside. The backend only asks a tool that is
+ * already running, and reuses an answer for a minute unless `force`.
+ */
+async function loadVm(force = false) {
+  const result = state.result;
+  if (!result) return;
+  let images;
+  try {
+    images = await api.vmImages();
+  } catch {
+    return;
+  }
+  if (state.result !== result) return;
+  if (state.vm.result !== result) state.vm = { result, images: [], bd: new Map(), acting: false };
+  state.vm.images = images;
+  let changed = false;
+  for (const img of images) {
+    try {
+      const bd = await api.vmBreakdown(img.id, force);
+      if (state.result !== result) return;
+      const old = state.vm.bd.get(img.id);
+      if (!old || old.measured_ms !== bd.measured_ms) changed = true;
+      state.vm.bd.set(img.id, bd);
+    } catch {
+      // The image stays one block.
+    }
+  }
+  if (changed && document.body.dataset.screen === 'result' && chart) {
+    state.suggest = null;
+    await refreshView();
+  }
+}
+
+/** Why the app shows no breakdown for an image ('' when it does). */
+function vmStatusText(status, tool) {
+  const vars = { tool: toolName(tool) };
+  if (status === 'not_installed') return t('vm_not_installed', vars);
+  if (status === 'stopped') return t('vm_stopped', vars);
+  if (status === 'unavailable') return t('vm_unavailable', vars);
+  return '';
+}
+
+/** Second line of an image's row in a folder list. */
+function vmRowSub(node) {
+  const { status, tool } = node.part;
+  return t(`vm_row_${status}`, { tool: toolName(tool) });
+}
+
+const PART_ICONS = { image: 'drive', volumes: 'drive', volume: 'drive', volumes_other: 'drive', machines: 'terminal', machine: 'terminal', system: 'lock' };
+const partIcon = (node) => PART_ICONS[node.part?.key] || 'layers';
+
+/** In use or not, the tool's own details, and the size the tool reported. */
+function partSub(node) {
+  const p = node.part || {};
+  const machine = p.key === 'machine';
+  const use = p.in_use === true ? t(machine ? 'vm_machine_running' : 'vm_in_use') : p.in_use === false ? t(machine ? 'vm_machine_stopped' : 'vm_unused') : '';
+  const group = PART_LABELS.has(p.key) && !['system', 'shared_layers', 'volumes_other', 'cache_other'].includes(p.key);
+  const kids = group && node.items > 0 ? t(node.items === 1 ? 'vm_n_one' : 'vm_n', { n: count(node.items) }) : '';
+  const detail = machine ? '' : p.detail;
+  const reported = p.reported != null ? t('vm_reported', { size: bytes(p.reported) }) : '';
+  return [kids, use, detail, reported].filter(Boolean).join(' · ');
+}
+
+function vmTooltipHint(node) {
+  const p = node.part || {};
+  const tool = toolName(state.view?.root?.part?.tool || p.tool);
+  const line = (text, ic = 'info') => `<div class="tt-hint">${icon(ic)} ${esc(text)}</div>`;
+  if (isVmImage(node)) return p.status === 'ok' ? line(t('vm_open_hint', { tool: toolName(p.tool) })) : line(vmStatusText(p.status, p.tool), 'warn');
+  if (p.key === 'system') return line(t('vm_system_hint', { tool }));
+  if (p.key === 'shared_layers') return line(t('vm_shared_layers_hint'));
+  if (p.key === 'machine') return line(t('vm_machine_hint'), 'lock');
+  return '';
+}
+
+/** Status of an image and the cleanups its tool offers, with Run buttons. */
+function vmStateHtml(imageId, tool) {
+  const bd = state.vm.result === state.result ? state.vm.bd.get(imageId) : null;
+  const refresh = (label) => `<button class="btn btn-sm ghost" type="button" data-vm-refresh="${imageId}">${icon('refresh')}${esc(label)}</button>`;
+  if (!bd) return `<p class="vm-status">${esc(t('vm_checking', { tool: toolName(tool) }))}</p>`;
+  if (bd.status !== 'ok') {
+    const err = bd.status === 'unavailable' && bd.error ? ` (${bd.error})` : '';
+    return `<p class="vm-status warn">${icon('warn')} ${esc(vmStatusText(bd.status, bd.tool) + err)}</p><div class="vm-actions">${refresh(t('vm_check'))}</div>`;
+  }
+  const when = shortDate(bd.measured_ms, true);
+  let html = `<div class="vm-measured"><span>${esc(t('vm_measured', { tool: toolName(bd.tool), when }))}</span>${refresh(t('vm_refresh'))}</div>`;
+  if (!bd.offers.length) return `${html}<p class="vm-status">${esc(t('vm_nothing'))}</p>`;
+  html += bd.offers
+    .map(
+      (o) => `
+      <div class="vm-offer">
+        <div class="vm-offer-text">
+          <b>${esc(t(`vm_a_${o.action}`))}</b>
+          <span>${esc(t(o.count === 1 ? 'vm_n_one' : 'vm_n', { n: count(o.count) }))} · ${esc(t('vm_frees', { size: bytes(o.frees) }))}</span>
+          <code>${esc(o.command)}</code>
+        </div>
+        <button class="btn btn-sm" type="button" data-vm-run="${imageId}" data-action="${esc(o.action)}"${state.vm.acting ? ' disabled' : ''}>${icon('broom')}${esc(t('vm_run'))}</button>
+      </div>`,
+    )
+    .join('');
+  return html;
+}
+
+/** The list of an open disk image: its status, cleanups, and parts. */
+function renderVmPanel(body, id, items, total) {
+  const root = state.view.root;
+  const scaled = items.some((g) => g.part?.reported != null);
+  let html = `<div class="vm-head">${vmStateHtml(id, root.part.tool)}${scaled ? `<p class="vm-status">${icon('info')} ${esc(t('vm_scaled', { tool: toolName(root.part.tool) }))}</p>` : ''}</div>`;
+  html += items
+    .map((g) => {
+      const own = rowHtml(g, { total, sub: partSub(g) });
+      const kids = (g.children || []).map((c) => partRowHtml(c, total)).join('');
+      return `<div class="vm-group">${own}${kids}</div>`;
+    })
+    .join('');
+  body.innerHTML = html;
+  bindVm(body);
+}
+
+/** A row for something inside a disk image (a volume, an image, a machine). */
+function partRowHtml(item, total) {
+  const cmd = item.part?.command;
+  let row = rowHtml(item, { total, sub: item.kind === 'group' ? null : partSub(item) }).replace('class="row', 'class="row nested');
+  if (cmd) row = row.replace('class="row nested', 'class="row nested has-cmd').replace('<div class="meta">', `<button class="btn btn-sm ghost vm-copy" type="button" data-copy-text="${esc(cmd)}" title="${esc(t('vm_machine_hint'))}">${icon('copy')}<code>${esc(cmd)}</code></button><div class="meta">`);
+  return row;
+}
+
+function bindVm(root) {
+  root.querySelectorAll('[data-vm-run]').forEach((b) => b.addEventListener('click', () => confirmVmAction(+b.dataset.vmRun, b.dataset.action)));
+  root.querySelectorAll('[data-vm-refresh]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      const id = +b.dataset.vmRefresh;
+      try {
+        state.vm.bd.set(id, await api.vmBreakdown(id, true));
+      } catch (e) {
+        toast(errText(e), 'err');
+      }
+      state.suggest = null;
+      await refreshView();
+    }),
+  );
+  root.querySelectorAll('[data-copy-text]').forEach((b) =>
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await copyText(b.dataset.copyText);
+      toast(t('clean_cmd_copied'));
+    }),
+  );
+}
+
+/**
+ * Asks before running a cleanup inside a disk image (like emptying the
+ * Trash: what goes and how much), then runs it and shows what it freed.
+ */
+function confirmVmAction(imageId, action) {
+  const bd = state.vm.bd.get(imageId);
+  const offer = bd?.offers.find((o) => o.action === action);
+  if (!offer || state.vm.acting) return;
+  const tool = toolName(bd.tool);
+  const vars = { n: count(offer.count), size: bytes(offer.frees), tool };
+  const more = offer.count - offer.names.length;
+  const names = offer.names.length
+    ? `<ul class="vm-names">${offer.names.map((n) => `<li>${esc(n)}</li>`).join('')}${more > 0 ? `<li class="more">${esc(t('vm_more', { n: count(more) }))}</li>` : ''}</ul>`
+    : '';
+  const root = $('#modal-root');
+  root.innerHTML = `
+    <div class="modal-overlay">
+      <div class="modal vm-modal" role="dialog" aria-modal="true" aria-labelledby="vm-h">
+        <div class="modal-icon">${icon('broom')}</div>
+        <h3 id="vm-h">${esc(t(`vm_confirm_${action}${offer.count === 1 ? '_one' : ''}`, vars))}</h3>
+        <p>${esc(t('vm_confirm_where', vars))}</p>
+        ${names}
+        <div class="sugg-cmd"><code>${esc(offer.command)}</code></div>
+        ${action === 'volume_prune' ? `<p class="modal-note">${icon('warn')} ${esc(t('vm_confirm_volumes_note'))}</p>` : ''}
+        <div class="modal-actions">
+          <button class="btn" id="m-cancel" type="button">${esc(t('cancel'))}</button>
+          <button class="btn danger" id="m-ok" type="button">${icon('broom')}<span>${esc(t('vm_run_now'))}</span></button>
+        </div>
+      </div>
+    </div>`;
+  const modal = root.querySelector('.modal');
+  let busy = false;
+  const close = () => {
+    if (root.contains(modal)) root.innerHTML = '';
+  };
+  $('#m-cancel').addEventListener('click', close);
+  root.querySelector('.modal-overlay').addEventListener('click', (e) => e.target === e.currentTarget && !busy && close());
+  $('#m-cancel').focus();
+  const ok = $('#m-ok');
+  ok.addEventListener('click', async () => {
+    busy = true;
+    state.vm.acting = true;
+    ok.disabled = true;
+    $('#m-cancel').disabled = true;
+    ok.lastChild.textContent = t('vm_running_now');
+    try {
+      const report = await api.vmAction(imageId, action);
+      state.vm.bd.set(imageId, report.breakdown);
+      close();
+      toast(report.reclaimed != null ? t('vm_done', { size: bytes(report.reclaimed), tool }) : t('vm_done_unknown', { tool }));
+    } catch (e) {
+      close();
+      const err = errText(e);
+      toast(err === 'not_running' ? t('vm_failed_not_running', { tool }) : err === 'not_installed' ? t('vm_not_installed', { tool }) : t('vm_failed', { error: err }), 'err');
+    } finally {
+      state.vm.acting = false;
+    }
+    state.suggest = null;
+    await refreshView();
+  });
 }
 
 // ------------------------------------------------------------------ export
@@ -1681,7 +1921,7 @@ function setupRowEvents(body) {
     const item = rowItem(e.target);
     if (!item) return;
     if (opensSpaceDialog(item)) openSpaceDialog();
-    else if (item.kind === 'dir') {
+    else if (item.kind === 'dir' || isVmImage(item)) {
       clearSearch(false);
       navigate(item.id, 'in', item.id);
     } else highlightRow(item.id, false);
@@ -1713,9 +1953,10 @@ function showTooltip(node, e) {
     }
   }
   else if (node.locked) hint = `<div class="tt-hint">${icon('lock')} ${esc(t('locked_hint'))}</div>`;
-  const clones = node.kind === 'hidden' || node.kind === 'group' ? '' : cloneNote(node);
+  else if (node.kind === 'part' || isVmImage(node)) hint = vmTooltipHint(node);
+  const clones = node.kind === 'hidden' || node.kind === 'group' || node.kind === 'part' ? '' : cloneNote(node);
   if (clones) hint += `<div class="tt-hint">${icon('copy')} ${esc(clones)}</div>`;
-  const sub = node.kind === 'group' ? t('smaller_items', { n: count(node.items) }) : node.kind === 'dir' ? itemsLabel(node.items) : '';
+  const sub = node.kind === 'group' ? t('smaller_items', { n: count(node.items) }) : node.kind === 'dir' ? itemsLabel(node.items) : node.kind === 'part' ? partSub(node) : '';
   const change =
     node.delta != null && state.compare
       ? `<div class="tt-change ${changeClass(node)}">${esc(

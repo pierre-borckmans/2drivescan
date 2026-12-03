@@ -337,7 +337,7 @@ export class Sunburst {
         ctx.closePath();
       }
       ctx.globalAlpha = a;
-      if (arc.node.kind === 'hidden' && sd > 0) {
+      if ((arc.node.kind === 'hidden' || arc.node.kind === 'part') && sd > 0) {
         ctx.fillStyle = this.hiddenPattern(color);
       } else {
         ctx.fillStyle = css(color);
@@ -361,7 +361,10 @@ export class Sunburst {
   }
 
   hiddenPattern(color) {
-    if (!this._pattern || this._patternColor !== color.join()) {
+    this._patterns ||= new Map();
+    const key = color.map(Math.round).join();
+    let pattern = this._patterns.get(key);
+    if (!pattern) {
       const c = document.createElement('canvas');
       c.width = c.height = 10;
       const p = c.getContext('2d');
@@ -373,10 +376,11 @@ export class Sunburst {
       p.moveTo(-2, 12);
       p.lineTo(12, -2);
       p.stroke();
-      this._pattern = this.ctx.createPattern(c, 'repeat');
-      this._patternColor = color.join();
+      pattern = this.ctx.createPattern(c, 'repeat');
+      if (this._patterns.size > 64) this._patterns.clear();
+      this._patterns.set(key, pattern);
     }
-    return this._pattern;
+    return pattern;
   }
 
   drawCenter() {
@@ -454,7 +458,7 @@ export class Sunburst {
         const chord = 2 * r0 * Math.sin(Math.min(span, Math.PI) / 2);
         const room = Math.min(span * rm, chord) - 12;
         if (room < 42) continue;
-        let text = node.kind === 'hidden' ? this.cb.hiddenLabel?.(node) || node.name : node.name;
+        let text = node.kind === 'hidden' || node.kind === 'part' ? this.cb.hiddenLabel?.(node) || node.name : node.name;
         text = fitText(ctx, text, room);
         if (!text) continue;
         const mid = START + ((arc.x0 + arc.x1) / 2) * TAU;
@@ -515,7 +519,7 @@ export class Sunburst {
     const center = !!hit?.center;
     const changed = arc !== this.hover?.arc || center !== !!this.hover?.center;
     this.hover = hit ? { arc, center } : null;
-    this.canvas.style.cursor = arc ? (arc.node.kind === 'dir' && arc.node.has_children ? 'zoom-in' : 'pointer') : center && this.cb.canGoUp?.() ? 'zoom-out' : 'default';
+    this.canvas.style.cursor = arc ? (arc.node.id >= 0 && arc.node.has_children ? 'zoom-in' : 'pointer') : center && this.cb.canGoUp?.() ? 'zoom-out' : 'default';
     if (changed) this.render();
     this.cb.onHover?.(arc ? arc.node : null, e, { center, arc });
   }

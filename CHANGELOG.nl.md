@@ -4,6 +4,17 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **Kijk in de schijfkopieën van Docker en OrbStack.** OrbStack, Docker Desktop, Colima, Podman en Rancher Desktop
+  bewaren alles in één grote schijfkopie, die in de grafiek één blok was. Als de tool draait, vraagt 2DriveScan
+  nu wat erin zit en gaat de schijfkopie open als een map: Docker-volumes, images, containers, buildcache en de
+  Linux-machines van OrbStack, elk met hun grootte en of iets ze gebruikt, plus "VM-systeem en overig" voor de
+  rest. De delen tellen altijd op tot wat de schijfkopie op schijf inneemt. Een tool die niet draait wordt nooit
+  gestart: de schijfkopie zegt dan "start OrbStack om erin te kijken" (of dat de tool niet is geïnstalleerd).
+  Ongebruikte volumes, ongebruikte images, buildcache en gestopte containers kun je met een knop Uitvoeren
+  verwijderen. Net als bij het legen van de prullenmand zie je eerst wat er weggaat en hoeveel dat vrijmaakt, en de
+  opdracht draait alleen op de engine van die schijfkopie. Een Linux-machine verwijdert de app nooit: hij toont de
+  opdracht `orb delete` om te kopiëren. De Docker-opruimsuggestie raadt `docker system prune` niet meer aan; die
+  laat volumes staan.
 - **De open scan blijft actueel (macOS).** Zolang de app open is, volgt hij de wijzigingen die macOS meldt voor
   de gescande map. Een paar seconden nadat het rustig wordt, leest hij alleen de gewijzigde mappen en werkt hij de
   scan op de achtergrond bij: geen scanscherm, en de map waarin je zit, de lijst en de verzamelbak blijven waar

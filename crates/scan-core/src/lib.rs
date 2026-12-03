@@ -24,7 +24,7 @@ pub use scanner::{scan, Progress, ProgressSnapshot, ScanError, ScanOptions};
 pub use store::SavedScan;
 pub use tree::{
     kind_str, ChangeItem, CloneInfo, CloneMark, Comparison, Crumb, ItemHit, Kind, Node, NodeId,
-    Tree, TreeStats, ViewNode, HIDDEN_SPACE,
+    PartInfo, Tree, TreeStats, ViewNode, HIDDEN_SPACE,
 };
 
 /// Tests that read the FSEvents history share the file system with the other

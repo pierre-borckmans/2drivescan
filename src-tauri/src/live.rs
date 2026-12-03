@@ -499,6 +499,31 @@ fn busy_scanning(state: &AppState) -> bool {
     state.active.lock().map(|a| a.is_some()).unwrap_or(true)
 }
 
+/// Has the open scan read the folder `dir` again now, and once more after
+/// `later`: a tool changed a file there (a disk image that gives space back
+/// after a cleanup) and the change stream may not report it right away.
+/// Does nothing while the scan is not kept up to date.
+pub fn recheck(app: &AppHandle, dir: PathBuf, later: Duration) {
+    let queue = |app: &AppHandle, dir: &Path| {
+        let state = app.state::<AppState>();
+        let Ok(session) = state.live.session.lock() else {
+            return;
+        };
+        if let Some(s) = session.as_ref() {
+            if let Ok(mut b) = s.shared.batcher.lock() {
+                b.requeue(vec![dir.to_path_buf()], Instant::now());
+            }
+            s.shared.wake.notify_all();
+        }
+    };
+    queue(app, &dir);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(later);
+        queue(&app, &dir);
+    });
+}
+
 /// Checks every folder of the open scan for changes (after the change
 /// stream lost track), in the background.
 #[tauri::command]

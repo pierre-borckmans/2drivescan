@@ -24,6 +24,36 @@ export const CATEGORY_COLORS = [
 export const GROUP_COLOR = [118, 124, 150];
 export const HIDDEN_COLOR = [70, 74, 100];
 
+/** Parts of a container tool's disk image (drawn striped, like hidden space). */
+export const PART_COLORS = {
+  volumes: hex('#4c8fd6'),
+  images: hex('#8f78d9'),
+  containers: hex('#4fae6a'),
+  build_cache: hex('#d98c3f'),
+  machines: hex('#2fb3b1'),
+  system: HIDDEN_COLOR,
+};
+const PART_GROUP = {
+  volume: 'volumes',
+  volumes_other: 'volumes',
+  image: 'images',
+  shared_layers: 'images',
+  container: 'containers',
+  cache: 'build_cache',
+  cache_other: 'build_cache',
+  machine: 'machines',
+};
+
+/** The group a part belongs to (`volumes` for a volume, ...). */
+export const partGroup = (key) => PART_GROUP[key] || key;
+
+/** Color of a part: its group's, a bit lighter for the items in it. */
+export function partColor(node) {
+  const key = node.part?.key;
+  const base = PART_COLORS[partGroup(key)] || HIDDEN_COLOR;
+  return PART_GROUP[key] ? lighten(base, 0.16) : base;
+}
+
 /** Colors for "color by changes": grew, shrank, new, unchanged. */
 export const CHANGE_COLORS = {
   up: hex('#ff6b5a'),
@@ -64,6 +94,7 @@ export function css(c, alpha = 1) {
 export function nodeColor(node, pos, depth, mode) {
   if (node.kind === 'group') return GROUP_COLOR;
   if (node.kind === 'hidden') return HIDDEN_COLOR;
+  if (node.kind === 'part') return partColor(node);
   const d = Math.max(0, depth - 1);
   if (mode === 'change') {
     if (node.delta == null) return lighten(CHANGE_COLORS.same, d * 0.04);
