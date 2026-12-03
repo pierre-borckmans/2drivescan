@@ -5,6 +5,15 @@ the Dutch version lives in `CHANGELOG.nl.md`.
 
 ## Unreleased
 
+- **The open scan stays up to date (macOS).** While the app is open, it follows the changes macOS reports for the
+  scanned folder. A few seconds after things settle, it reads only the folders that changed and updates the scan
+  in the background: no rescan screen, and the folder you are in, the list and the Collector stay where they are.
+  Sizes, the usage bar and hidden space follow, and clones keep counting once (only new or changed clones are
+  measured again). A small "Up to date" / "Updating…" note sits in the status line. Nothing is updated while a scan,
+  a duplicate search or a move to the Trash runs. If macOS loses track of changes and its change log cannot fill
+  the gap, the status line says "Changes detected" with a Refresh link that checks every folder in the background.
+  "Changes" keeps comparing with your last real scan; the updated scan is saved every few minutes and when you
+  quit, so the next start begins from it. Switch it off in Settings → Scans → "Keep scan up to date".
 - **APFS clones count once.** On a Mac, a copy made with `cp -c` or the Finder's Duplicate shares its blocks with
   the original, so five clones of a 12 GB disk image take 12 GB, not 60. 2DriveScan used to add them up anyway.
   Exact clones in one folder now count once (the one with the smallest name keeps the size, the others show

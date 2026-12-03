@@ -4,6 +4,17 @@ Alle belangrijke wijzigingen in 2DriveScan. De Engelse versie staat in `CHANGELO
 
 ## Nog niet uitgebracht
 
+- **De open scan blijft actueel (macOS).** Zolang de app open is, volgt hij de wijzigingen die macOS meldt voor
+  de gescande map. Een paar seconden nadat het rustig wordt, leest hij alleen de gewijzigde mappen en werkt hij de
+  scan op de achtergrond bij: geen scanscherm, en de map waarin je zit, de lijst en de verzamelbak blijven waar
+  ze zijn. Groottes, de gebruiksbalk en de verborgen ruimte gaan mee, en klonen blijven één keer tellen (alleen
+  nieuwe of gewijzigde klonen worden opnieuw gemeten). In de statusregel staat een klein "Actueel" / "Bijwerken…".
+  Er wordt niets bijgewerkt zolang een scan, een zoektocht naar dubbele bestanden of een verplaatsing naar de
+  prullenmand loopt. Raakt macOS het spoor van de wijzigingen kwijt en kan zijn wijzigingslog het gat niet vullen,
+  dan meldt de statusregel "Wijzigingen gevonden" met een link Vernieuwen die op de achtergrond elke map
+  controleert. "Veranderingen" blijft vergelijken met je laatste echte scan; de bijgewerkte scan wordt om de paar
+  minuten bewaard en bij afsluiten, zodat de volgende start ermee begint. Uitzetten kan in Instellingen → Scans →
+  "Scan actueel houden".
 - **APFS-klonen tellen één keer.** Op een Mac deelt een kopie gemaakt met `cp -c` of Dupliceer in de Finder haar
   blokken met het origineel, dus vijf klonen van een schijfkopie van 12 GB nemen 12 GB in, geen 60. 2DriveScan
   telde ze toch allemaal op. Exacte klonen in één map tellen nu één keer (die met de kleinste naam houdt de

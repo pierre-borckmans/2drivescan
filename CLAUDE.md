@@ -10,11 +10,20 @@ The owner communicates in Dutch; the app UI and repo docs are English (UI also h
   not change (not when the previous scan lacks file dates or had other exclusions), and an interrupted scan is
   saved and continued. `Tree::compare_with` compares two scans by path; `duplicates.rs` finds identical files
   (size → first/last 16 KiB → XXH3 of the contents).
+  `live.rs` keeps an open scan up to date: `Watcher` (live FSEvents stream), `Batcher` (debounce; the app's own
+  folders are passive so saving cannot loop), and a refresh that patches the `Tree` in place (plan → read → apply,
+  so the tree is only locked briefly; NodeIds stay, new nodes are appended, folders are added up again to the
+  root). Clone ranges are cached in `Tree::extents` (not saved) so a refresh maps only new or changed clones.
+  When the stream drops events, `live::recover` replays the stored history. Tests in `live_tests.rs`.
   macOS-only code is only tested on the macOS CI runner (`bulk_listing_matches_read_dir`).
 - `src-tauri/src/main.rs` – Tauri commands (scan, view, list, search, trash, reveal, compare, duplicates…);
   `volumes.rs` – drive list and per-OS scan rules (stay on one volume, macOS firmlinks, Linux pseudo filesystems);
   `cleanup.rs` – cleanup suggestions per OS and the CSV export. Saving a new scan moves the finished one it
   replaces to `<hash>.prev` (the previous scan used for "Changes").
+  `live.rs` – "Keep scan up to date" (macOS): one watcher session per open tree (stopped by `set_tree`), no
+  refresh while a scan, duplicate search or trash runs, `scan-refreshed` / `live-status` events. A refreshed
+  scan keeps its scan date (so saving it never rotates `.prev`), is saved at most every 2 minutes and on exit,
+  and moves its history mark forward.
 - `ui/js/main.js` – app controller; `sunburst.js` – canvas chart with camera-based zoom animation;
   `treemap.js` – squarified treemap with the same interface and colors;
   `mock.js` – demo backend used when `window.__TAURI__` is missing (browser preview / website demo);

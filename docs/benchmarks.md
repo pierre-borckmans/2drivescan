@@ -273,6 +273,72 @@ root equals the total counted once (789.1 GB). Adding up the categories of
 the root takes 180 ms; what 20 large clones free together takes 400 ms (it
 walks every file with clone information).
 
+## Keeping a scan up to date (0.6)
+
+With "Keep scan up to date" on, the app watches the scanned folder with an
+FSEvents stream and, once changes settle, reads only the reported folders
+and patches the open tree in place (`crates/scan-core/src/live.rs`). Measured
+with `examples/live_bench.rs` on a test folder of 100,000 small files in
+10,000 folders plus a 64 MB disk image with three clones (110,107 nodes),
+two runs, warm cache. Other agents were working on the Mac (load average 3.4
+to 6.4); no compiler was running when the runs started. Every refresh was
+checked against a full scan of the folder afterwards: same sizes, file
+counts, overlap and root fair share.
+
+| Change | Folders read | Wall | CPU |
+|---|---|---|---|
+| Nothing (10 s, watcher on) | 0 | | 0.02 / 0.04 ms in 10 s |
+| 1 GiB file created | 1 | 1.3 / 1.2 ms | 1.5 / 1.6 ms |
+| 1 GiB file deleted | 1 | 2.0 / 0.4 ms | 2.6 / 0.6 ms |
+| Folder of 10,000 files created | 1 (+ the new folder) | 15.3 / 14.2 ms | 16.1 / 15.7 ms |
+| Folder of 10,000 files deleted | 2 / 2,219 | 1.1 / 91.6 ms | 1.4 / 148.2 ms |
+| Exact clone of the image added | 2 | 2.7 / 0.3 ms | 2.7 / 0.6 ms |
+| 4 MB of a clone rewritten | 1 | 3.0 / 0.9 ms | 4.8 / 1.4 ms |
+| Clone deleted | 1 | 2.8 / 0.6 ms | 2.9 / 1.4 ms |
+| Every folder checked ("Refresh" after lost events) | all | 37.6 / 59.0 ms | 126 / 189 ms |
+| For comparison: rescan with the previous scan | all | 38.6 / 35.8 ms | 408 / 375 ms |
+
+- **Idle.** The watcher thread sleeps in its run loop and the refresh thread
+  waits on a condition variable: no timers, so no CPU while nothing changes.
+  Watching `/` for 30 s while other agents built and ran tests delivered 825
+  events for 123 folders and cost 8.3 ms of CPU (0.03% of one core) for
+  receiving them; refreshes of those folders come on top.
+- **Clones.** A new exact clone needs no mapping: the ranges of mapped files
+  are kept in memory since the scan (`Tree::extents`, at most 4M ranges, 16
+  bytes each) and exact clones share them. A rewritten clone maps that file
+  and, when it was the one whose ranges stood for its group, one other member
+  (2 files); a deleted clone maps 1. The full scan maps every clone again (3.4
+  to 5.4 s on the disk measured above). Working the overlap and fair shares
+  out again still walks every clone: 0.6 s on that disk (see "Fair shares"),
+  and the tree is locked for writing meanwhile.
+- **Dropped events.** Deleting the 10,000 files made macOS drop events for
+  the stream in both runs (`MustScanSubDirs | UserDropped` on the root,
+  repeated for about 3 s). In the first run the stored history still had
+  every change (`history::folders_since`, 40 folders in 384 ms, the sync with
+  the temp folder included), so only 2 folders were read. In the second the
+  stored history had the drop too, and the benchmark checked every folder
+  (2,219 read because their date changed or they were new since the scan,
+  92 ms). The app does not do that by itself: it shows "Changes detected" with
+  a Refresh link instead (see below). The exact-clone step of the second run
+  also recovered its folders from the history (7 folders, 132 ms), after late
+  drop events.
+
+Why the refresh patches the tree instead of running a background rescan with
+the open tree as `previous`: a rescan builds a second tree of the same size
+next to the open one (a scan of the home folder peaks at 1.4 GB), copies
+every node into it and maps every clone again (seconds on a full disk). The
+rescan in the table also checks every folder's date; with the change history
+it would skip that, but not the copy or the mapping. And the UI would have to
+find its folder, selection and Collector again by path. Patching costs 1 to
+16 ms here and keeps every NodeId, so the UI only fetches the view again.
+
+Why "Changes detected" instead of an automatic full check when the stream
+and the stored history both lost track: drops happen during bursts of disk
+activity, which is when a full check (on a home folder: one `lstat` per
+folder, 2.6 s and several CPU seconds) hurts most, and it can repeat while
+the burst lasts. Most drops are recovered from the stored history without
+the user noticing.
+
 ## Tried and dropped
 
 | Idea | Result |
@@ -296,7 +362,11 @@ walks every file with clone information).
   as done; it could move to a background thread in `main.rs`.
 - No cold-cache numbers (see above) and no measurements on Linux or Windows.
 - Every scan maps the clones again, rescans too (3 to 5 s on the disk above).
-  Extents of files whose size and date did not change could be kept.
+  Refreshes of an open scan reuse the extents of files whose date and length
+  did not change; rescans could too if the extents were saved.
+- Refreshes were not measured on a whole disk. Besides reading the changed
+  folders, each one counts unreadable folders and the scan's statistics over
+  every node, and a change to clones works the overlap out again (0.6 s).
 
 ## Reproducing
 
@@ -308,6 +378,11 @@ $B /tmp/synth --runs 5                  # fresh scans
 $B /tmp/synth --runs 5 --rescan         # rescans
 $B /tmp/synth --raw --threads 8         # the listing ceiling (macOS)
 scripts/bench-ab.sh old-bench new-bench /tmp/synth 7 --post
+
+# Keeping a scan up to date (macOS): test folder in the temp folder, about 30 s
+cargo build --release -p scan-core --example live_bench
+target/release/examples/live_bench --files 100000 --idle 10
+target/release/examples/live_bench --watch / --idle 30   # events and CPU only
 ```
 
 To compare two versions, build the example at each commit and copy the
