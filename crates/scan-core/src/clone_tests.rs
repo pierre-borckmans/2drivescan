@@ -622,7 +622,11 @@ fn mapped_sharing_is_saved_and_loaded() {
     ]);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("mapped.2ds");
-    assert!(store::save(&m.tree, &file, 0).unwrap().sharing);
+    let summary = store::save(&m.tree, &file, 0).unwrap();
+    assert!(summary.sharing);
+    // The summary's size counts shared blocks once, as the chart does.
+    assert_eq!(summary.size, m.tree.fair_size(m.tree.root()));
+    assert_eq!(store::read_summary(&file).unwrap().size, summary.size);
     let loaded = store::load(&file).unwrap();
     assert!(loaded.clones_mapped());
     assert_eq!(loaded.overlap(), m.tree.overlap());

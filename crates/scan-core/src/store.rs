@@ -71,6 +71,7 @@ pub struct SavedScan {
     pub scanned_at_ms: i64,
     pub elapsed_ms: u64,
     pub complete: bool,
+    /// Size on disk: blocks clones share count once; hidden space left out.
     pub size: u64,
     pub files: u64,
     pub dirs: u64,
@@ -318,7 +319,11 @@ fn write(tree: &Tree, path: &Path, elapsed_ms: u64, version: u16) -> io::Result<
         scanned_at_ms: stats.scanned_at_ms,
         elapsed_ms,
         complete: stats.complete,
-        size: stats.size.saturating_sub(stats.hidden),
+        // On disk: blocks that clones share count once, as the chart shows.
+        size: stats
+            .size
+            .saturating_sub(stats.overlap)
+            .saturating_sub(stats.hidden),
         files: stats.files,
         dirs: stats.dirs,
         unreadable: stats.unreadable,
